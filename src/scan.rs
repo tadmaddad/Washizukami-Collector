@@ -222,8 +222,10 @@ fn collect_run_key_windows(
             // data_len is in bytes; convert to UTF-16 code units.
             let wchar_count = data_len as usize / 2;
             let wchars: Vec<u16> = data_buf[..wchar_count * 2]
-                .chunks_exact(2)
-                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| u16::from_le_bytes(*b))
                 .collect();
             let value_str = String::from_utf16_lossy(&wchars);
             let value_str = value_str.trim_end_matches('\0');
@@ -289,8 +291,10 @@ fn decode_task_xml(bytes: &[u8]) -> Option<String> {
     if bytes.starts_with(&[0xFF, 0xFE]) {
         // UTF-16 LE with BOM — skip the 2-byte BOM, then decode.
         let words: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| u16::from_le_bytes(*b))
             .collect();
         Some(String::from_utf16_lossy(&words).to_string())
     } else {
