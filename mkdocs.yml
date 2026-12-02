@@ -1,0 +1,32 @@
+site_name: Washizukami
+site_url: https://jawfishlab.com/washizukami/
+repo_url: https://github.com/tadmaddad/Washizukami-Collector
+repo_name: tadmaddad/Washizukami-Collector
+
+theme:
+  name: material
+  features:
+    - navigation.sections
+    - navigation.top
+    - content.code.copy
+
+nav:
+  - Home: index.md
+  - Getting Started: getting-started.md
+  - Usage: usage.md
+  - Collected Artifacts: artifacts.md
+  - Customizing: customizing.md
+  - Development: development.md
+
+markdown_extensions:
+  - toc:
+      permalink: true
+  - tables
+  - attr_list
+  - md_in_html
+  - pymdownx.highlight
+  - pymdownx.superfences
+
+validation:
+  links:
+    anchors: warn
