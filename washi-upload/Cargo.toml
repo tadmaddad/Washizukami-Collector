@@ -1,0 +1,52 @@
+[package]
+name = "washi-upload"
+version = "0.1.0-beta.1"
+edition = "2024"
+description = "Companion tool: upload a Washizukami collection folder to Amazon S3 (beta)"
+publish = false
+
+# washi-upload is a standalone package with its own Cargo.lock, deliberately
+# NOT a member of a workspace with the collector: a shared lockfile would let
+# the AWS SDK's version floors (e.g. serde) move the collector's resolved
+# dependencies. Keeping them apart guarantees `washi` builds exactly as before.
+
+[[bin]]
+name = "washi-upload"
+path = "src/main.rs"
+
+# Every dependency below is local to washi-upload. The collector (washi) does
+# not link any of them.
+#
+# TLS: aws-config / aws-sdk-s3 are built with `default-https-client`, which is
+# hyper 1.x + rustls (aws-lc-rs crypto). No OpenSSL / SChannel DLLs are needed.
+# The aws-sdk-s3 default features are switched off to avoid pulling in the
+# legacy hyper 0.14 client (`rustls` feature) and SigV4a, which we don't use.
+[dependencies]
+aws-config = { version = "1.8", default-features = false, features = [
+    "default-https-client",
+    "rt-tokio",
+    "credentials-process",
+    "sso",
+] }
+aws-sdk-s3 = { version = "1.100", default-features = false, features = [
+    "default-https-client",
+    "rt-tokio",
+] }
+aws-credential-types = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+anyhow = "1"
+chrono = "0.4"
+base64 = "0.22"
+bytes = "1"
+rpassword = "7"
+
+# Same release settings as the collector.
+[profile.release]
+opt-level     = 3
+lto           = "fat"
+codegen-units = 1
+strip         = "symbols"

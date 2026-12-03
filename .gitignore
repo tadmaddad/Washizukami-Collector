@@ -1,5 +1,6 @@
 # Rust build artifacts
 /target/
+/washi-upload/target/
 
 # Output from forensic collection runs (never commit collected artifacts)
 output/
