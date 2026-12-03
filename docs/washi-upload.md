@@ -255,8 +255,8 @@ When you run the same command again:
 
 If `upload-state.json` cannot be read or is not valid, `washi-upload` does not
 guess. It stops with exit code 1. Move the file aside (for example rename it
-to `upload-state.json.broken`) and run again. Files already in S3 are then
-checked and uploaded again as needed.
+to `upload-state.json.broken`) and run again. Without a state file every file
+is uploaded again (on a versioned bucket, the earlier versions are kept).
 
 ### Records: `upload.log` and `upload-report.json`
 

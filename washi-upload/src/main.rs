@@ -139,8 +139,8 @@ fn run(cli: Cli) -> Result<i32> {
             eprintln!("\nError: upload state is unknown: {e:#}");
             eprintln!(
                 "\n  washi-upload will not guess. Move {0} (and any {0}.tmp / .bak) out of\n  \
-                 the folder, e.g. to {0}.broken, then run again. Files already on S3 are\n  \
-                 re-checked and re-uploaded as needed.",
+                 the folder, e.g. to {0}.broken, then run again. Without a state file every\n  \
+                 file is uploaded again (on a versioned bucket earlier versions are kept).",
                 plan::STATE_FILE
             );
             return Ok(1);
