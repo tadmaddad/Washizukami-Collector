@@ -16,6 +16,7 @@ nav:
   - Usage: usage.md
   - Collected Artifacts: artifacts.md
   - Customizing: customizing.md
+  - washi-upload (Beta): washi-upload.md
   - Development: development.md
 
 markdown_extensions:
