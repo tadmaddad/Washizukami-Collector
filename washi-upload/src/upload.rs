@@ -342,13 +342,14 @@ impl<'a> Engine<'a> {
                         ObjectMatch::NoChecksum
                             if matches!(
                                 st.files[i].verification.as_deref(),
-                                Some("parts_listparts" | "parts_upload_ack")
+                                Some("parts_listparts" | "parts_upload_ack" | "put_response")
                             ) && obj.size == Some(size) =>
                         {
-                            // Verified earlier by part checks; S3 still has an
-                            // object of the right size and gives no checksum.
+                            // Verified earlier from upload-time evidence (put
+                            // response / part checks); S3 still has an object
+                            // of the right size and offers no checksum on read.
                             self.log.line(&format!(
-                                "SKIP      {rel}  already verified (part checks) at {}",
+                                "SKIP      {rel}  already verified (upload-time checksum) at {}",
                                 self.uri(&key)
                             ));
                             println!("            already verified on S3 - not re-sent");
