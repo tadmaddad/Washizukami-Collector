@@ -41,8 +41,13 @@ pub struct FileEntry {
     pub key: Option<String>,
     pub size: Option<u64>,
     pub mode: Option<String>,
+    /// Collection-time SHA-256 from collection.log (transcribed; compared only
+    /// when `verify_performed`).
     pub sha256_expected: Option<String>,
+    /// `collection_log` or `none`.
     pub sha256_source: Option<HashSource>,
+    /// S3's checksum of the stored object, always recorded so the receiving
+    /// side can check downloads against it.
     pub s3_checksum_sha256: Option<String>,
     pub s3_checksum_type: Option<String>,
     pub version_id: Option<String>,
@@ -80,9 +85,22 @@ pub fn verification_note(method: Option<&str>) -> Option<String> {
     }
 }
 
+/// Note for a file a `--verify` run could not verify for lack of a reference.
+pub const NO_REFERENCE_NOTE: &str = "No collection.log reference for this file: not verified \
+     (uploaded as is). 正本なし・照合対象外";
+
 impl FileEntry {
-    pub fn from_state(f: &FileState) -> Self {
+    /// `verify_run`: this run was started with `--verify`.
+    pub fn from_state(f: &FileState, verify_run: bool) -> Self {
         let verified = f.status == Status::Verified;
+        let no_reference = f.sha256_source != Some(HashSource::CollectionLog);
+        let note = if verify_run && no_reference && f.status != Status::Failed {
+            Some(NO_REFERENCE_NOTE.to_owned())
+        } else if verified {
+            verification_note(f.verification.as_deref())
+        } else {
+            None
+        };
         Self {
             relative_path: f.relative_path.clone(),
             key: Some(f.key.clone()),
@@ -104,7 +122,7 @@ impl FileEntry {
                 .ok()
                 .and_then(|v| v.as_str().map(str::to_owned))
                 .unwrap_or_default(),
-            note: verification_note(f.verification.as_deref()),
+            note,
             error: f.error.clone(),
         }
     }
@@ -133,13 +151,19 @@ impl FileEntry {
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct Totals {
     pub files: usize,
+    /// Uploaded and not verified (default run, or no reference).
+    pub uploaded: usize,
+    /// Uploaded and verified (`--verify`).
     pub verified: usize,
     pub failed: usize,
+    /// Not finished, including uploads `--verify` could not verify.
     pub incomplete: usize,
     pub bytes_total: u64,
+    /// Bytes of files that are uploaded or verified.
+    pub bytes_uploaded: u64,
     pub bytes_verified: u64,
     pub sha256_from_collection_log: usize,
-    pub sha256_computed_at_upload: usize,
+    pub sha256_source_none: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -149,8 +173,13 @@ pub struct Report {
     pub started: Times,
     pub finished: Times,
     pub host: String,
-    /// 0 = all verified, 1 = run could not proceed, 2 = some files incomplete.
+    /// 0 = all files uploaded (and, with `--verify`, verified where a reference
+    /// exists), 1 = run could not proceed, 2 = some files failed or incomplete.
     pub exit_code: i32,
+    /// True when the run was started with `--verify`: files with a
+    /// collection.log reference were hashed, compared with it, and checked
+    /// against S3's checksum after upload. False: no hash comparison at all.
+    pub verify_performed: bool,
     pub result: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fatal_error: Option<String>,
@@ -182,17 +211,32 @@ pub fn totals(entries: &[FileEntry]) -> Totals {
             "verified" => {
                 t.verified += 1;
                 t.bytes_verified += e.size.unwrap_or(0);
+                t.bytes_uploaded += e.size.unwrap_or(0);
+            }
+            "uploaded" if e.error.is_none() => {
+                t.uploaded += 1;
+                t.bytes_uploaded += e.size.unwrap_or(0);
             }
             "failed" => t.failed += 1,
             _ => t.incomplete += 1,
         }
         match e.sha256_source {
             Some(HashSource::CollectionLog) => t.sha256_from_collection_log += 1,
-            Some(HashSource::ComputedAtUpload) => t.sha256_computed_at_upload += 1,
+            Some(HashSource::None) => t.sha256_source_none += 1,
             None => {}
         }
     }
     t
+}
+
+/// A file counts as finished when it is verified, or uploaded with nothing
+/// left to do (an upload `--verify` could not verify carries an error).
+pub fn is_finished(f: &FileState) -> bool {
+    match f.status {
+        Status::Verified => true,
+        Status::Uploaded => f.error.is_none(),
+        _ => false,
+    }
 }
 
 pub fn hostname() -> String {
@@ -208,4 +252,72 @@ pub fn hostname() -> String {
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "unknown".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{FileState, HashSource, Status};
+
+    fn file(status: Status, source: HashSource, error: Option<&str>) -> FileState {
+        FileState {
+            relative_path: "a".into(),
+            key: "k/a".into(),
+            size: 10,
+            sha256_expected: None,
+            sha256_source: Some(source),
+            mode: "single".into(),
+            status,
+            s3_checksum_sha256: Some("sum".into()),
+            s3_checksum_type: Some("FULL_OBJECT".into()),
+            version_id: None,
+            verification: None,
+            multipart: None,
+            error: error.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn totals_and_finished() {
+        let files = [
+            file(Status::Uploaded, HashSource::None, None),
+            file(Status::Verified, HashSource::CollectionLog, None),
+            file(
+                Status::Uploaded,
+                HashSource::CollectionLog,
+                Some("no checksum"),
+            ),
+            file(Status::Failed, HashSource::CollectionLog, Some("changed")),
+        ];
+        assert!(is_finished(&files[0]));
+        assert!(is_finished(&files[1]));
+        assert!(!is_finished(&files[2]));
+        assert!(!is_finished(&files[3]));
+        let e: Vec<FileEntry> = files
+            .iter()
+            .map(|f| FileEntry::from_state(f, true))
+            .collect();
+        let t = totals(&e);
+        assert_eq!(
+            (t.uploaded, t.verified, t.incomplete, t.failed),
+            (1, 1, 1, 1)
+        );
+        assert_eq!(t.bytes_uploaded, 20);
+        assert_eq!(t.sha256_from_collection_log, 3);
+        assert_eq!(t.sha256_source_none, 1);
+        // The S3 checksum is reported whether or not anything was verified.
+        assert_eq!(e[0].s3_checksum_sha256.as_deref(), Some("sum"));
+    }
+
+    #[test]
+    fn no_reference_note_only_on_verify_runs() {
+        let f = file(Status::Uploaded, HashSource::None, None);
+        assert_eq!(
+            FileEntry::from_state(&f, true).note.as_deref(),
+            Some(NO_REFERENCE_NOTE)
+        );
+        assert_eq!(FileEntry::from_state(&f, false).note, None);
+        let json = serde_json::to_string(&FileEntry::from_state(&f, false)).unwrap();
+        assert!(json.contains("\"sha256_source\":\"none\""));
+    }
 }

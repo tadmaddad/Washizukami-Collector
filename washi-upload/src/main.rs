@@ -28,14 +28,17 @@ use uplog::UploadLog;
 /// Upload a Washizukami collection folder to Amazon S3 (beta).
 ///
 /// Run this on a safe, networked machine — never on the machine the evidence
-/// was collected from. Files are uploaded one-to-one, hashed (SHA-256) and
-/// checked against collection.log, then verified against S3's checksum.
-/// Interrupted runs resume from <SOURCE_DIR>/upload-state.json: just run the
-/// same command again.
+/// was collected from. Files are uploaded one-to-one with SHA-256 checksums
+/// that S3 checks on receipt; S3's checksum of each object is recorded in
+/// upload-report.json. Comparing the files with the collection-time hashes in
+/// collection.log happens only with --verify; otherwise that is left to the
+/// receiving side. Interrupted runs resume from <SOURCE_DIR>/upload-state.json:
+/// just run the same command again.
 ///
-/// Exit codes: 0 = everything uploaded and verified; 1 = the run could not
-/// proceed (credentials, connection, --strict, bad arguments or state);
-/// 2 = some files are not finished or failed verification (run again to resume).
+/// Exit codes: 0 = every file uploaded (and, with --verify, verified where
+/// collection.log has its hash); 1 = the run could not proceed (credentials,
+/// connection, --strict, bad arguments or state); 2 = some files are not
+/// finished or failed verification (run again to resume).
 #[derive(Parser, Debug)]
 #[command(name = "washi-upload", version, about, long_about)]
 struct Cli {
@@ -67,6 +70,14 @@ struct Cli {
     /// configured.
     #[arg(long)]
     strict: bool,
+
+    /// Verify against the collection-time SHA-256 hashes in collection.log:
+    /// re-hash each file that collection.log lists before uploading it (a
+    /// mismatch is not uploaded) and check S3's checksum afterwards. Files
+    /// collection.log does not list are uploaded unverified. Without this
+    /// flag no hashes are compared.
+    #[arg(long)]
+    verify: bool,
 
     /// Show files, keys, total size and part plan, then exit. No network
     /// access, no credentials, nothing written.
@@ -205,7 +216,7 @@ fn run(cli: Cli) -> Result<i32> {
         existing_state,
     };
 
-    print_plan(&prep, cli.dry_run);
+    print_plan(&prep, cli.dry_run, cli.verify);
 
     if cli.dry_run {
         println!("\nDry run: nothing was uploaded and nothing was written.");
@@ -272,7 +283,7 @@ fn part_plan(f: &plan::LocalFile, st: Option<&UploadState>) -> Option<(u64, u64)
     Some((ps, plan::parts_count(f.size, ps)))
 }
 
-fn print_plan(p: &Prepared, verbose_list: bool) {
+fn print_plan(p: &Prepared, verbose_list: bool, verify: bool) {
     let d = &p.destination;
     let total: u64 = p.files.iter().map(|f| f.size).sum();
     let mut n_multi = 0u64;
@@ -321,20 +332,28 @@ fn print_plan(p: &Prepared, verbose_list: bool) {
             l.unmapped_lines
         ),
         (None, Some(e)) => println!("  collection.log: {e}"),
-        (None, None) => println!(
-            "  collection.log: not found - every file's SHA-256 will be computed at upload"
-        ),
+        (None, None) => println!("  collection.log: not found - no reference hashes"),
+    }
+    if verify {
+        println!(
+            "  Verification: --verify - files listed in collection.log are re-hashed and compared\n  \
+             {:14}before upload, and checked against S3's checksum after; others are not verified",
+            ""
+        );
+    } else {
+        println!(
+            "  Verification: off - no hashes are compared (use --verify to check against\n  \
+             {:14}collection.log); S3's checksums are recorded in {}",
+            "",
+            plan::REPORT_FILE
+        );
     }
     if let Some(s) = &p.existing_state {
-        let v = s
-            .files
-            .iter()
-            .filter(|f| f.status == Status::Verified)
-            .count();
+        let done = s.files.iter().filter(|f| report::is_finished(f)).count();
         println!(
-            "  Resume state: {} ({} of {} recorded files verified)",
+            "  Resume state: {} ({} of {} recorded files already uploaded)",
             plan::STATE_FILE,
-            v,
+            done,
             s.files.len()
         );
     }
@@ -356,7 +375,7 @@ fn print_plan(p: &Prepared, verbose_list: bool) {
             };
             let reference = match &p.collection_log {
                 Some(l) if collog::lookup(l, &f.relative).is_some() => "collection_log",
-                _ => "computed",
+                _ => "none",
             };
             println!(
                 "  {:<10} {:>12}  {:<28} {:<15} {}",
@@ -389,6 +408,11 @@ async fn run_upload(cli: Cli, prep: Prepared, started: Times) -> Result<i32> {
         d.region,
         d.endpoint.as_deref().unwrap_or("(AWS default)")
     ));
+    log.line(if cli.verify {
+        "VERIFY    on: files with a collection.log hash are compared with it and with S3's checksum"
+    } else {
+        "VERIFY    off: no hash comparison (S3's checksums are recorded)"
+    });
     let mut ctx = RunCtx {
         cli,
         prep,
@@ -506,6 +530,7 @@ async fn run_upload(cli: Cli, prep: Prepared, started: Times) -> Result<i32> {
         d.bucket.clone(),
         ctx.prep.source.clone(),
         &log,
+        ctx.cli.verify,
     );
     if let Err(e) = engine.save(&mut st) {
         eprintln!("\nError: {e}");
@@ -519,27 +544,26 @@ async fn run_upload(cli: Cli, prep: Prepared, started: Times) -> Result<i32> {
     let mut fatal: Option<Fatal> = None;
     for (idx, lf) in ctx.prep.files.iter().enumerate() {
         let i = st.find(&lf.relative).expect("record exists");
-        // A file whose size differs from its record keeps the record's size so
-        // check_local can flag it; new files take the current size.
-        if st.files[i].sha256_expected.is_none() {
-            st.files[i].size = lf.size;
-            st.files[i].mode = Mode::for_size(lf.size).as_str().into();
-        } else if st.files[i].size != lf.size {
-            let why = format!(
-                "local file changed since previous run (size {} -> {}); not uploaded",
-                st.files[i].size, lf.size
-            );
-            println!(
-                "[{:>5}/{n}] {}  {}",
-                idx + 1,
-                lf.relative,
-                human_bytes(lf.size)
-            );
-            st.files[i].status = Status::Failed;
-            st.files[i].error = Some(why.clone());
-            log.line(&format!("FAILED    {}  reason: {why}", lf.relative));
-            println!("            FAILED: {why}");
-            continue;
+        // A file whose size differs from its record starts over at the new
+        // size. Whether that is acceptable is decided against collection.log
+        // (with --verify), not against an earlier run.
+        if st.files[i].size != lf.size {
+            let f = &mut st.files[i];
+            if f.status != Status::Pending {
+                log.line(&format!(
+                    "WARN      {}  size changed since previous run ({} -> {}); starting over",
+                    lf.relative, f.size, lf.size
+                ));
+            }
+            f.size = lf.size;
+            f.mode = Mode::for_size(lf.size).as_str().into();
+            f.status = Status::Ready;
+            f.multipart = None;
+            f.verification = None;
+            f.s3_checksum_sha256 = None;
+            f.s3_checksum_type = None;
+            f.version_id = None;
+            f.error = None;
         }
         println!(
             "[{:>5}/{n}] {}  {}{}",
@@ -570,6 +594,14 @@ async fn run_upload(cli: Cli, prep: Prepared, started: Times) -> Result<i32> {
                 "            verified ({})",
                 f.verification.as_deref().unwrap_or("-")
             ),
+            Status::Uploaded if f.error.is_none() => println!(
+                "            uploaded{}",
+                if ctx.cli.verify && f.sha256_source != Some(state::HashSource::CollectionLog) {
+                    " (no collection.log hash - not verified)"
+                } else {
+                    ""
+                }
+            ),
             _ => {
                 if let Some(e) = &f.error {
                     println!("            {}: {e}", status_word(f.status));
@@ -593,8 +625,8 @@ async fn run_upload(cli: Cli, prep: Prepared, started: Times) -> Result<i32> {
     match fatal {
         Some(Fatal::S3(e)) => {
             auth_stop_message(&e);
-            let any_verified = st.files.iter().any(|f| f.status == Status::Verified);
-            let code = if e.class == s3::ErrClass::AccessDenied && any_verified {
+            let any_done = st.files.iter().any(report::is_finished);
+            let code = if e.class == s3::ErrClass::AccessDenied && any_done {
                 2
             } else {
                 1
@@ -687,8 +719,13 @@ struct RunCtx<'a> {
 
 impl RunCtx<'_> {
     fn build_report(&self, st: Option<&UploadState>, code: i32, fatal: Option<String>) -> Report {
+        let verify = self.cli.verify;
         let mut files: Vec<FileEntry> = match st {
-            Some(s) => s.files.iter().map(FileEntry::from_state).collect(),
+            Some(s) => s
+                .files
+                .iter()
+                .map(|f| FileEntry::from_state(f, verify))
+                .collect(),
             None => self
                 .prep
                 .files
@@ -729,8 +766,8 @@ impl RunCtx<'_> {
                 mapped_entries: 0,
                 unmapped_lines: 0,
                 note: Some(self.prep.collection_log_error.clone().unwrap_or_else(|| {
-                    "collection.log not found in SOURCE_DIR: every SHA-256 was computed at \
-                     upload (sha256_source=computed_at_upload)"
+                    "collection.log not found in SOURCE_DIR: no file has a reference hash \
+                     (sha256_source=none)"
                         .into()
                 })),
             },
@@ -742,9 +779,15 @@ impl RunCtx<'_> {
             finished: Times::now(),
             host: report::hostname(),
             exit_code: code,
-            result: match code {
-                0 => "complete: all files uploaded and verified",
-                2 => "incomplete: some files not uploaded or not verified; run again to resume",
+            verify_performed: verify,
+            result: match (code, verify) {
+                (0, false) => {
+                    "complete: all files uploaded (no hash verification; --verify not given)"
+                }
+                (0, true) => {
+                    "complete: all files uploaded; files with a collection.log hash verified"
+                }
+                (2, _) => "incomplete: some files failed or are not finished; run again to resume",
                 _ => "stopped: the run could not proceed",
             }
             .into(),
@@ -788,8 +831,8 @@ impl RunCtx<'_> {
         let r = self.build_report(st, code, fatal);
         self.write_report(&r);
         self.log.line(&format!(
-            "END       exit={code}  verified={} failed={} incomplete={}  (report kept locally only; not uploaded)",
-            r.totals.verified, r.totals.failed, r.totals.incomplete
+            "END       exit={code}  uploaded={} verified={} failed={} incomplete={}  (report kept locally only; not uploaded)",
+            r.totals.uploaded, r.totals.verified, r.totals.failed, r.totals.incomplete
         ));
         self.log.sync();
         print_summary(&r);
@@ -797,14 +840,14 @@ impl RunCtx<'_> {
     }
 
     async fn finish(&self, st: &UploadState, client: &aws_sdk_s3::Client) -> i32 {
-        let all_ok =
-            st.files.iter().all(|f| f.status == Status::Verified) && self.prep.issues.is_empty();
+        let all_ok = st.files.iter().all(report::is_finished) && self.prep.issues.is_empty();
         let code = if all_ok { 0 } else { 2 };
         let r = self.build_report(Some(st), code, None);
         let report_ok = self.write_report(&r);
         self.log.line(&format!(
-            "END       exit={code}  files={} verified={} failed={} incomplete={} bytes={}",
+            "END       exit={code}  files={} uploaded={} verified={} failed={} incomplete={} bytes={}",
             r.totals.files,
+            r.totals.uploaded,
             r.totals.verified,
             r.totals.failed,
             r.totals.incomplete,
@@ -829,8 +872,14 @@ impl RunCtx<'_> {
             let result = match std::fs::read(self.prep.source.join(name)) {
                 Ok(data) => {
                     let sum = resume::b64_digest(&data);
-                    match s3::put_object(client, &d.bucket, &key, bytes::Bytes::from(data), &sum)
-                        .await
+                    match s3::put_object(
+                        client,
+                        &d.bucket,
+                        &key,
+                        bytes::Bytes::from(data),
+                        Some(&sum),
+                    )
+                    .await
                     {
                         Ok(p) => {
                             let vid = p
@@ -867,7 +916,7 @@ impl RunCtx<'_> {
         self.log.sync();
         if !records_ok && code == 0 {
             eprintln!(
-                "\n  The data files are verified, but the report could not be uploaded. Run the\n  \
+                "\n  The data files are uploaded, but the report could not be uploaded. Run the\n  \
                  same command again to upload it."
             );
             return 2;
@@ -882,16 +931,33 @@ fn print_summary(r: &Report) {
     println!("  ── Summary ──────────────────────────────────────────");
     println!("  Files      : {}", t.files);
     println!(
-        "  Verified   : {}  ({})",
-        t.verified,
-        human_bytes(t.bytes_verified)
+        "  Uploaded   : {}  ({})",
+        t.uploaded + t.verified,
+        human_bytes(t.bytes_uploaded)
     );
+    if r.verify_performed {
+        println!(
+            "  Verified   : {}  ({})",
+            t.verified,
+            human_bytes(t.bytes_verified)
+        );
+    }
     println!("  Failed     : {}", t.failed);
     println!("  Incomplete : {}", t.incomplete);
     println!(
-        "  SHA-256 reference: {} from collection.log, {} computed at upload",
-        t.sha256_from_collection_log, t.sha256_computed_at_upload
+        "  SHA-256 reference: {} from collection.log, {} none",
+        t.sha256_from_collection_log, t.sha256_source_none
     );
+    if r.verify_performed {
+        if t.sha256_source_none > 0 {
+            println!(
+                "  Note: {} file(s) have no collection.log hash and were not verified",
+                t.sha256_source_none
+            );
+        }
+    } else {
+        println!("  Verification: not performed (--verify not given)");
+    }
     let partial: Vec<&FileEntry> = r
         .files
         .iter()
@@ -903,7 +969,11 @@ fn print_summary(r: &Report) {
             partial.len()
         );
     }
-    for f in r.files.iter().filter(|f| !f.verified) {
+    for f in r
+        .files
+        .iter()
+        .filter(|f| !(f.verified || (f.status == "uploaded" && f.error.is_none())))
+    {
         println!(
             "  ! {}  [{}] {}",
             f.relative_path,
@@ -912,4 +982,27 @@ fn print_summary(r: &Report) {
         );
     }
     println!("  Result     : {} (exit {})", r.result, r.exit_code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn verify_flag_is_off_by_default_and_independent_of_strict() {
+        let c = Cli::try_parse_from(["washi-upload", "DIR"]).unwrap();
+        assert!(!c.verify && !c.strict);
+        let c = Cli::try_parse_from(["washi-upload", "DIR", "--verify"]).unwrap();
+        assert!(c.verify && !c.strict);
+        let c = Cli::try_parse_from(["washi-upload", "DIR", "--strict"]).unwrap();
+        assert!(!c.verify && c.strict);
+    }
+
+    #[test]
+    fn verify_help_mentions_collection_log() {
+        let help = Cli::command().render_long_help().to_string();
+        let at = help.find("--verify").expect("--verify in help");
+        assert!(help[at..].contains("collection.log"));
+    }
 }

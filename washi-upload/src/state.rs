@@ -32,13 +32,19 @@ pub enum Status {
     Failed,
 }
 
+/// Where `sha256_expected` came from. The only reference (正本) is the
+/// collection-time SHA-256 recorded in collection.log; washi-upload never
+/// establishes one of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HashSource {
     /// Taken from an `[OK]` line in collection.log.
     CollectionLog,
-    /// Computed by washi-upload (no `[OK]` line for this file).
-    ComputedAtUpload,
+    /// No collection.log reference for this file. (`computed_at_upload`, written
+    /// by earlier beta builds, is read as `none`: such hashes are not a
+    /// reference.)
+    #[serde(alias = "computed_at_upload")]
+    None,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,9 +58,12 @@ pub enum PartStatus {
 pub struct PartState {
     pub number: u32,
     pub etag: Option<String>,
-    /// Base64 SHA-256 of this part's bytes (computed in the same read pass as
-    /// the whole-file hash).
-    pub sha256: String,
+    /// Base64 SHA-256 of this part's bytes. With `--verify` it is computed
+    /// locally in the same read pass as the whole-file hash; otherwise it is
+    /// the value S3 returned for the part (calculated by the SDK on the bytes
+    /// sent). `None` until known.
+    #[serde(default)]
+    pub sha256: Option<String>,
     pub status: PartStatus,
 }
 
@@ -63,7 +72,8 @@ pub struct MultipartState {
     pub upload_id: Option<String>,
     pub part_size: u64,
     pub parts_total: u32,
-    /// `FULL_OBJECT` or `COMPOSITE`, as requested at CreateMultipartUpload.
+    /// Checksum type requested at CreateMultipartUpload (always `COMPOSITE`;
+    /// state from earlier beta builds may say `FULL_OBJECT`).
     #[serde(default)]
     pub checksum_type: Option<String>,
     pub parts: Vec<PartState>,
@@ -74,6 +84,9 @@ pub struct FileState {
     pub relative_path: String,
     pub key: String,
     pub size: u64,
+    /// Collection-time SHA-256 from collection.log (hex), when the file could
+    /// be mapped to an `[OK]` line. Transcribed every run; compared only with
+    /// `--verify`.
     pub sha256_expected: Option<String>,
     pub sha256_source: Option<HashSource>,
     pub mode: String,
@@ -84,7 +97,8 @@ pub struct FileState {
     pub s3_checksum_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version_id: Option<String>,
-    /// How the upload was verified (`full_object`, `composite`, `parts`, ...).
+    /// How the upload was verified (`full_object`, `composite_parts`, ...).
+    /// Set only by `--verify` runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -263,8 +277,8 @@ mod tests {
             relative_path: "memory.dmp".into(),
             key: "cases/2026-INC-0142/H/memory.dmp".into(),
             size: 40 * 1024 * 1024,
-            sha256_expected: Some("cd".repeat(32)),
-            sha256_source: Some(HashSource::ComputedAtUpload),
+            sha256_expected: None,
+            sha256_source: Some(HashSource::None),
             mode: "multipart".into(),
             status: Status::Uploading,
             s3_checksum_sha256: None,
@@ -275,12 +289,12 @@ mod tests {
                 upload_id: Some("uid".into()),
                 part_size: 8 * 1024 * 1024,
                 parts_total: 5,
-                checksum_type: Some("FULL_OBJECT".into()),
+                checksum_type: Some("COMPOSITE".into()),
                 parts: (1..=5)
                     .map(|n| PartState {
                         number: n,
                         etag: (n == 1).then(|| "\"e1\"".into()),
-                        sha256: format!("p{n}"),
+                        sha256: (n == 1).then(|| format!("p{n}")),
                         status: if n == 1 {
                             PartStatus::Done
                         } else {
@@ -309,8 +323,33 @@ mod tests {
         assert!(!d.join(STATE_BAK_FILE).exists());
         let text = std::fs::read_to_string(d.join(STATE_FILE)).unwrap();
         assert!(text.contains("\"sha256_source\": \"collection_log\""));
-        assert!(text.contains("\"sha256_source\": \"computed_at_upload\""));
+        assert!(text.contains("\"sha256_source\": \"none\""));
+        assert!(!text.contains("computed_at_upload"));
         assert!(text.contains("\"schema_version\": 1"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn earlier_beta_state_still_loads() {
+        // State written before computed_at_upload was dropped: the old value
+        // reads as `none` and a part hash given as a plain string still loads.
+        let d = tmpdir("old");
+        let mut s = sample();
+        save(&d, &mut s).unwrap();
+        let text = std::fs::read_to_string(d.join(STATE_FILE))
+            .unwrap()
+            .replace("\"none\"", "\"computed_at_upload\"");
+        std::fs::write(d.join(STATE_FILE), text).unwrap();
+        let Loaded::Found(back) = load(&d).unwrap() else {
+            panic!("state not found")
+        };
+        assert_eq!(back.files[1].sha256_source, Some(HashSource::None));
+        assert_eq!(
+            back.files[1].multipart.as_ref().unwrap().parts[0]
+                .sha256
+                .as_deref(),
+            Some("p1")
+        );
         std::fs::remove_dir_all(&d).unwrap();
     }
 

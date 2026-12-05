@@ -36,6 +36,13 @@ pub fn composite_sha256(part_b64: &[String]) -> Option<String> {
     Some(format!("{}-{}", B64.encode(h.finalize()), part_b64.len()))
 }
 
+/// The COMPOSITE checksum implied by the part SHA-256s recorded in state, if
+/// every part has one.
+pub fn recorded_composite(mp: &MultipartState) -> Option<String> {
+    let sums: Option<Vec<String>> = mp.parts.iter().map(|p| p.sha256.clone()).collect();
+    composite_sha256(&sums?)
+}
+
 /// Drop a `-N` part-count suffix (HeadObject includes it, GetObjectAttributes
 /// does not).
 fn strip_part_suffix(s: &str) -> &str {
@@ -97,46 +104,54 @@ pub fn check_object(
     ObjectMatch::Mismatch(format!("S3 checksum {remote_sum} does not match"))
 }
 
-// ── Local consistency ─────────────────────────────────────────────────────────
-
-/// Compare a file's state record with what is on disk now. `Err(reason)` means
-/// the file changed since it was recorded and must not be uploaded.
-pub fn check_local(rec: &FileState, size: u64, sha256_hex: &str) -> Result<(), String> {
-    if rec.size != size {
-        return Err(format!(
-            "local file changed since previous run (size {} -> {size})",
-            rec.size
-        ));
-    }
-    if let Some(exp) = rec.sha256_expected.as_deref()
-        && !exp.eq_ignore_ascii_case(sha256_hex)
-    {
-        return Err("local file changed since previous run (SHA-256 differs from state)".into());
-    }
-    Ok(())
-}
-
 // ── Per-file resume action ────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
-    /// Recorded as verified: confirm the object still matches, don't resend.
+    /// `--verify`, recorded as verified: confirm the object still matches the
+    /// reference, don't resend.
     CheckVerified,
-    /// Upload finished but verification didn't: verify only.
+    /// `--verify`, uploaded earlier but not verified: verify only.
     VerifyUploaded,
+    /// No verification for this file, already uploaded (or verified by an
+    /// earlier `--verify` run): confirm the object exists, don't resend.
+    CheckExists,
     /// A multipart upload was in flight: work out what happened.
     RecoverInFlight,
     /// Start (or restart) the upload.
     Fresh,
 }
 
-pub fn action_for(f: &FileState) -> Action {
+/// Does this run verify a file? Only with `--verify`, and only when the file
+/// has a collection.log reference (正本). Everything else is uploaded without
+/// any local hashing or comparison.
+pub fn collates(verify: bool, has_reference: bool) -> bool {
+    verify && has_reference
+}
+
+/// `collate` is true when this run verifies this file (see [`collates`]).
+pub fn action_for(f: &FileState, collate: bool) -> Action {
     let has_upload_id = f.multipart.as_ref().is_some_and(|m| m.upload_id.is_some());
     match f.status {
-        Status::Verified => Action::CheckVerified,
-        Status::Uploaded => Action::VerifyUploaded,
+        Status::Verified if collate => Action::CheckVerified,
+        Status::Uploaded if collate => Action::VerifyUploaded,
+        Status::Verified | Status::Uploaded => Action::CheckExists,
         Status::Uploading | Status::Failed if has_upload_id => Action::RecoverInFlight,
         _ => Action::Fresh,
+    }
+}
+
+/// Without verification, an earlier upload counts as present when S3 has an
+/// object of the recorded size at the key.
+pub fn object_present(remote: Option<&RemoteObject>, expected_size: u64) -> Result<(), String> {
+    match remote {
+        None => Err("missing on S3".into()),
+        Some(o) => match o.size {
+            Some(sz) if sz != expected_size => {
+                Err(format!("size on S3 {sz} != expected {expected_size}"))
+            }
+            _ => Ok(()),
+        },
     }
 }
 
@@ -147,6 +162,10 @@ pub enum InFlight {
     /// Upload ID gone and the object matches: Complete succeeded before the
     /// crash. Mark verified without re-uploading.
     RecoveredVerified(ObjectMatch),
+    /// Same, without verification: the object has the expected size (and,
+    /// when the part SHA-256s are recorded, the expected COMPOSITE checksum).
+    /// Mark uploaded without re-uploading.
+    RecoveredUploaded,
     /// Upload ID gone and no object: start a new multipart upload.
     Restart,
     /// Inconsistent; a human has to look.
@@ -186,6 +205,41 @@ pub fn decide_inflight(
     }
 }
 
+/// `decide_inflight` for a run that does not verify this file: no local hash
+/// exists, so the object is judged by size and, if every part's SHA-256 was
+/// recorded, by the COMPOSITE checksum those imply.
+pub fn decide_inflight_unverified(
+    upload_id_listed: bool,
+    object: Option<&RemoteObject>,
+    expected_size: u64,
+    recorded_composite: Option<&str>,
+) -> InFlight {
+    match (upload_id_listed, object) {
+        (true, None) => InFlight::ResumeParts,
+        (true, Some(_)) => InFlight::ManualCheck(
+            "both the multipart upload ID and an object at the key exist; check manually".into(),
+        ),
+        (false, None) => InFlight::Restart,
+        (false, Some(obj)) => {
+            if let Err(why) = object_present(Some(obj), expected_size) {
+                return InFlight::ManualCheck(format!(
+                    "upload ID is gone and the object at the key does not match ({why}); \
+                     check manually"
+                ));
+            }
+            if let (Some(comp), Some(remote)) = (recorded_composite, obj.checksum_sha256.as_deref())
+                && strip_part_suffix(remote) != strip_part_suffix(comp)
+            {
+                return InFlight::ManualCheck(format!(
+                    "upload ID is gone and the object at the key does not match (S3 checksum \
+                     {remote} differs from the recorded parts); check manually"
+                ));
+            }
+            InFlight::RecoveredUploaded
+        }
+    }
+}
+
 // ── Part reconciliation ───────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -216,7 +270,8 @@ pub fn part_len(file_size: u64, part_size: u64, number: u32) -> u64 {
 
 /// Make the state agree with S3 — S3 is authoritative. A part counts as done
 /// only if S3 has it with our SHA-256 (or, when S3 gives no checksum, with the
-/// expected size).
+/// expected size). A part whose SHA-256 is not yet known (no `--verify`, and
+/// the upload response was lost) is accepted on size and takes S3's value.
 pub fn reconcile_parts(
     mp: &mut MultipartState,
     file_size: u64,
@@ -233,16 +288,26 @@ pub fn reconcile_parts(
                 }
                 false
             }
-            Some(rp) => match rp.checksum_sha256.as_deref() {
-                Some(sum) => {
-                    if sum == p.sha256 {
+            Some(rp) => match (rp.checksum_sha256.as_deref(), p.sha256.as_deref()) {
+                (Some(sum), Some(ours)) => {
+                    if sum == ours {
                         true
                     } else {
                         r.mismatched += 1;
                         false
                     }
                 }
-                None => {
+                (Some(sum), None) => {
+                    let want = part_len(file_size, mp.part_size, p.number);
+                    if rp.size.is_none_or(|s| s == want) {
+                        p.sha256 = Some(sum.to_owned());
+                        true
+                    } else {
+                        r.mismatched += 1;
+                        false
+                    }
+                }
+                (None, _) => {
                     let want = part_len(file_size, mp.part_size, p.number);
                     if rp.size == Some(want) {
                         r.unchecked += 1;
@@ -277,8 +342,8 @@ mod tests {
             relative_path: "memory.dmp".into(),
             key: "k".into(),
             size: 20,
-            sha256_expected: Some("aa".repeat(32)),
-            sha256_source: Some(HashSource::ComputedAtUpload),
+            sha256_expected: None,
+            sha256_source: Some(HashSource::None),
             mode: "multipart".into(),
             status,
             s3_checksum_sha256: None,
@@ -301,14 +366,14 @@ mod tests {
             upload_id: Some("u".into()),
             part_size: 8,
             parts_total: parts.len() as u32,
-            checksum_type: Some("FULL_OBJECT".into()),
+            checksum_type: Some("COMPOSITE".into()),
             parts: parts
                 .iter()
                 .enumerate()
                 .map(|(i, (h, s))| PartState {
                     number: i as u32 + 1,
                     etag: (*s == PartStatus::Done).then(|| format!("\"old{}\"", i + 1)),
-                    sha256: (*h).into(),
+                    sha256: (!h.is_empty()).then(|| (*h).into()),
                     status: *s,
                 })
                 .collect(),
@@ -379,34 +444,104 @@ mod tests {
     }
 
     #[test]
-    fn local_change_detection() {
-        let f = file(Status::Verified, None);
-        assert!(check_local(&f, 20, &"AA".repeat(32)).is_ok());
-        assert!(check_local(&f, 21, &"aa".repeat(32)).is_err());
-        assert!(check_local(&f, 20, &"bb".repeat(32)).is_err());
+    fn verification_is_opt_in() {
+        assert!(
+            !collates(false, true),
+            "default: no comparison even with a reference"
+        );
+        assert!(!collates(false, false));
+        assert!(collates(true, true));
+        assert!(
+            !collates(true, false),
+            "--verify: no reference, not verified"
+        );
     }
 
     #[test]
-    fn actions() {
+    fn actions_with_verify() {
+        let a = |s, id| action_for(&file(s, id), true);
+        assert_eq!(a(Status::Verified, Some("u")), Action::CheckVerified);
+        assert_eq!(a(Status::Uploaded, None), Action::VerifyUploaded);
+        assert_eq!(a(Status::Uploading, Some("u")), Action::RecoverInFlight);
+        assert_eq!(a(Status::Failed, Some("u")), Action::RecoverInFlight);
+        assert_eq!(a(Status::Uploading, None), Action::Fresh);
+        assert_eq!(a(Status::Pending, None), Action::Fresh);
+        assert_eq!(a(Status::Failed, None), Action::Fresh);
+    }
+
+    #[test]
+    fn actions_without_verify() {
+        // Default run: finished files are only checked for presence; the
+        // verified-skip rule applies to --verify runs only.
+        let a = |s, id| action_for(&file(s, id), false);
+        assert_eq!(a(Status::Verified, None), Action::CheckExists);
+        assert_eq!(a(Status::Uploaded, None), Action::CheckExists);
+        assert_eq!(a(Status::Uploading, Some("u")), Action::RecoverInFlight);
+        assert_eq!(a(Status::Pending, None), Action::Fresh);
+    }
+
+    #[test]
+    fn presence_check() {
+        let o = RemoteObject {
+            size: Some(20),
+            ..Default::default()
+        };
+        assert!(object_present(Some(&o), 20).is_ok());
+        assert!(object_present(Some(&o), 21).is_err());
+        assert!(object_present(None, 20).is_err());
+        let unknown = RemoteObject::default();
+        assert!(object_present(Some(&unknown), 20).is_ok());
+    }
+
+    #[test]
+    fn inflight_without_verify() {
+        let comp = composite_sha256(&[b64_digest(b"a"), b64_digest(b"b")]).unwrap();
+        let obj = RemoteObject {
+            size: Some(2),
+            checksum_sha256: Some(comp.clone()),
+            checksum_type: Some("COMPOSITE".into()),
+            version_id: None,
+        };
         assert_eq!(
-            action_for(&file(Status::Verified, Some("u"))),
-            Action::CheckVerified
+            decide_inflight_unverified(true, None, 2, None),
+            InFlight::ResumeParts
         );
         assert_eq!(
-            action_for(&file(Status::Uploaded, None)),
-            Action::VerifyUploaded
+            decide_inflight_unverified(false, None, 2, None),
+            InFlight::Restart
         );
         assert_eq!(
-            action_for(&file(Status::Uploading, Some("u"))),
-            Action::RecoverInFlight
+            decide_inflight_unverified(false, Some(&obj), 2, Some(&comp)),
+            InFlight::RecoveredUploaded
         );
+        // Part sums not all recorded: size decides.
         assert_eq!(
-            action_for(&file(Status::Failed, Some("u"))),
-            Action::RecoverInFlight
+            decide_inflight_unverified(false, Some(&obj), 2, None),
+            InFlight::RecoveredUploaded
         );
-        assert_eq!(action_for(&file(Status::Uploading, None)), Action::Fresh);
-        assert_eq!(action_for(&file(Status::Pending, None)), Action::Fresh);
-        assert_eq!(action_for(&file(Status::Failed, None)), Action::Fresh);
+        assert!(matches!(
+            decide_inflight_unverified(false, Some(&obj), 3, None),
+            InFlight::ManualCheck(_)
+        ));
+        let other = composite_sha256(&[b64_digest(b"x"), b64_digest(b"y")]).unwrap();
+        assert!(matches!(
+            decide_inflight_unverified(false, Some(&obj), 2, Some(&other)),
+            InFlight::ManualCheck(_)
+        ));
+    }
+
+    #[test]
+    fn recorded_composite_needs_every_part() {
+        use PartStatus::*;
+        let a = b64_digest(b"a");
+        let b = b64_digest(b"b");
+        let m = mp(&[(&a, Done), (&b, Done)]);
+        assert_eq!(
+            recorded_composite(&m),
+            composite_sha256(&[a.clone(), b.clone()])
+        );
+        let m = mp(&[(&a, Done), ("", Pending)]);
+        assert_eq!(recorded_composite(&m), None);
     }
 
     #[test]
@@ -492,6 +627,22 @@ mod tests {
         assert_eq!(m.parts[2].status, Pending, "size 3 != expected 4");
         assert_eq!(r.mismatched, 2);
         assert_eq!(r.unchecked, 1);
+    }
+
+    #[test]
+    fn unknown_part_sums_take_s3_value() {
+        use PartStatus::*;
+        // Default run: part SHA-256s are learnt from S3, not computed locally.
+        let mut m = mp(&[("", Done), ("", Pending), ("", Pending)]);
+        let remote = [rp(1, Some("s1"), 8), rp(2, Some("s2"), 7), rp(3, None, 4)];
+        let r = reconcile_parts(&mut m, 20, &remote);
+        assert_eq!(m.parts[0].status, Done);
+        assert_eq!(m.parts[0].sha256.as_deref(), Some("s1"));
+        assert_eq!(m.parts[1].status, Pending, "size 7 != expected 8");
+        assert_eq!(m.parts[1].sha256, None);
+        assert_eq!(m.parts[2].status, Done);
+        assert_eq!(r.unchecked, 1);
+        assert_eq!(r.mismatched, 1);
     }
 
     #[test]

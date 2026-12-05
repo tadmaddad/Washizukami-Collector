@@ -305,14 +305,16 @@ pub struct PutResult {
     pub version_id: Option<String>,
 }
 
-/// Single PutObject with the whole-file SHA-256 attached. `data` is the exact
-/// buffer that was hashed.
+/// Single PutObject with a SHA-256 checksum. With `Some(sum)` (a value
+/// computed locally from `data`) that value is sent; with `None` the SDK
+/// calculates the SHA-256 of the bytes it sends. Either way S3 checks the
+/// checksum on receipt and stores it with the object.
 pub async fn put_object(
     c: &Client,
     bucket: &str,
     key: &str,
     data: Bytes,
-    sha256_b64: &str,
+    sha256_b64: Option<&str>,
 ) -> Result<PutResult, S3Error> {
     let len = data.len() as u64;
     with_retry(|| {
@@ -323,7 +325,8 @@ pub async fn put_object(
                 .bucket(bucket)
                 .key(key)
                 .content_length(len as i64)
-                .checksum_sha256(sha256_b64)
+                .checksum_algorithm(ChecksumAlgorithm::Sha256)
+                .set_checksum_sha256(sha256_b64.map(str::to_owned))
                 .body(ByteStream::from(data))
                 .customize()
                 .config_override(timeout_override(len))
@@ -412,25 +415,15 @@ pub async fn head_object(
 
 // ── Multipart ─────────────────────────────────────────────────────────────────
 
-/// CreateMultipartUpload with SHA-256. `full_object` selects
-/// ChecksumType=FULL_OBJECT, otherwise COMPOSITE.
-pub async fn create_multipart(
-    c: &Client,
-    bucket: &str,
-    key: &str,
-    full_object: bool,
-) -> Result<String, S3Error> {
-    let ty = if full_object {
-        ChecksumType::FullObject
-    } else {
-        ChecksumType::Composite
-    };
+/// CreateMultipartUpload with SHA-256, ChecksumType=COMPOSITE. (S3 does not
+/// support FULL_OBJECT for SHA-256.)
+pub async fn create_multipart(c: &Client, bucket: &str, key: &str) -> Result<String, S3Error> {
     let out = with_retry(|| async {
         c.create_multipart_upload()
             .bucket(bucket)
             .key(key)
             .checksum_algorithm(ChecksumAlgorithm::Sha256)
-            .checksum_type(ty.clone())
+            .checksum_type(ChecksumType::Composite)
             .send()
             .await
             .map_err(|e| convert("CreateMultipartUpload", e))
@@ -446,8 +439,13 @@ pub async fn create_multipart(
 
 pub struct PartResult {
     pub etag: String,
+    /// The part's SHA-256 as S3 echoed it.
+    pub checksum_sha256: Option<String>,
 }
 
+/// UploadPart with a SHA-256 checksum: `Some(sum)` sends a locally computed
+/// value (and the echo must match it); `None` lets the SDK calculate it on
+/// the bytes sent.
 pub async fn upload_part(
     c: &Client,
     bucket: &str,
@@ -455,7 +453,7 @@ pub async fn upload_part(
     upload_id: &str,
     number: u32,
     data: Bytes,
-    sha256_b64: &str,
+    sha256_b64: Option<&str>,
 ) -> Result<PartResult, S3Error> {
     let len = data.len() as u64;
     with_retry(|| {
@@ -468,7 +466,8 @@ pub async fn upload_part(
                 .upload_id(upload_id)
                 .part_number(number as i32)
                 .content_length(len as i64)
-                .checksum_sha256(sha256_b64)
+                .checksum_algorithm(ChecksumAlgorithm::Sha256)
+                .set_checksum_sha256(sha256_b64.map(str::to_owned))
                 .body(ByteStream::from(data))
                 .customize()
                 .config_override(timeout_override(len))
@@ -481,8 +480,8 @@ pub async fn upload_part(
                 code: None,
                 detail: "response had no ETag".into(),
             })?;
-            if let Some(sum) = out.checksum_sha256()
-                && sum != sha256_b64
+            if let (Some(sum), Some(ours)) = (out.checksum_sha256(), sha256_b64)
+                && sum != ours
             {
                 return Err(S3Error {
                     class: ErrClass::BadChecksum,
@@ -491,7 +490,10 @@ pub async fn upload_part(
                     detail: format!("part {number}: S3 echoed a different SHA-256"),
                 });
             }
-            Ok(PartResult { etag })
+            Ok(PartResult {
+                etag,
+                checksum_sha256: out.checksum_sha256().map(str::to_owned),
+            })
         }
     })
     .await
@@ -598,19 +600,16 @@ pub struct CompleteResult {
 pub struct DonePart {
     pub number: u32,
     pub etag: String,
-    pub sha256: String,
+    pub sha256: Option<String>,
 }
 
-/// CompleteMultipartUpload. For FULL_OBJECT uploads the whole-file SHA-256 is
-/// sent too, so S3 itself rejects the completion if the assembled object
-/// does not match.
+/// CompleteMultipartUpload (COMPOSITE: each part's SHA-256 is listed).
 pub async fn complete_multipart(
     c: &Client,
     bucket: &str,
     key: &str,
     upload_id: &str,
     parts: &[DonePart],
-    full_object_sha256_b64: Option<&str>,
 ) -> Result<CompleteResult, S3Error> {
     let completed: Vec<CompletedPart> = parts
         .iter()
@@ -618,7 +617,7 @@ pub async fn complete_multipart(
             CompletedPart::builder()
                 .part_number(p.number as i32)
                 .e_tag(&p.etag)
-                .checksum_sha256(&p.sha256)
+                .set_checksum_sha256(p.sha256.clone())
                 .build()
         })
         .collect();
@@ -628,18 +627,12 @@ pub async fn complete_multipart(
     let out = with_retry(|| {
         let body = body.clone();
         async move {
-            let mut req = c
-                .complete_multipart_upload()
+            c.complete_multipart_upload()
                 .bucket(bucket)
                 .key(key)
                 .upload_id(upload_id)
-                .multipart_upload(body);
-            if let Some(sum) = full_object_sha256_b64 {
-                req = req
-                    .checksum_type(ChecksumType::FullObject)
-                    .checksum_sha256(sum);
-            }
-            req.send()
+                .multipart_upload(body)
+                .send()
                 .await
                 .map_err(|e| convert("CompleteMultipartUpload", e))
         }
