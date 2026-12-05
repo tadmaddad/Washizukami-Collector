@@ -22,12 +22,20 @@ event. Feedback is very welcome.
 Highlights:
 
 - Mirrors the folder file by file to `[<prefix>/]<folder>/<relative path>`.
-- Checks each file's SHA-256 against `collection.log`. Changed files are
-  **never** uploaded silently.
-- Attaches SHA-256 checksums to every upload, reads them back from S3
-  afterwards, and records how each file was verified.
-- Resumes after interruption from `upload-state.json`: verified files are
-  skipped, and multipart uploads continue from the parts already in S3.
+- Attaches a SHA-256 checksum to every upload, which S3 checks on receipt. S3's
+  checksum for every file is recorded in the report, next to the
+  collection-time hash from `collection.log`.
+- **Optional verification with `--verify`:** each file listed in
+  `collection.log` is re-hashed and compared with its collection-time hash
+  before upload (a changed file is not uploaded), and S3's checksum is checked
+  afterwards. Files without a `collection.log` hash are uploaded unverified
+  and marked "正本なし・照合対象外" (no reference, not verified). **Without
+  `--verify`, no hashes are compared, and a file that changed after
+  collection is uploaded as it is.** Detecting tampering or change is the
+  receiving side's job: compare the downloaded files with `collection.log`.
+- Resumes after interruption from `upload-state.json`: files already uploaded
+  are confirmed on S3 and skipped, and multipart uploads continue from the
+  parts already in S3.
 - Uploads `upload-report.json` and `upload.log` last. The S3 copy of the
   report is the authoritative record.
 - Checks the bucket's Versioning and Object Lock settings, warning by default
@@ -43,10 +51,15 @@ washi-upload.exe E:\HOSTNAME_ALL_20261203103000 --bucket my-evidence --prefix ca
 
 # Upload
 washi-upload.exe E:\HOSTNAME_ALL_20261203103000 --bucket my-evidence --prefix cases/2026-INC-0142
+
+# Upload, checking each file against collection.log
+washi-upload.exe E:\HOSTNAME_ALL_20261203103000 --bucket my-evidence --prefix cases/2026-INC-0142 --verify
 ```
 
-Exit codes: `0` means all verified. `1` means the run could not proceed.
-`2` means some files are incomplete; run the same command again to resume.
+Exit codes: `0` means every file was uploaded (and, with `--verify`, verified
+where `collection.log` has its hash). `1` means the run could not proceed.
+`2` means some files are incomplete or failed verification; run the same
+command again to resume.
 Full documentation:
 [docs/washi-upload.md](https://github.com/tadmaddad/Washizukami-Collector/blob/main/docs/washi-upload.md).
 
@@ -56,19 +69,23 @@ Full documentation:
   collect-and-upload kit mode, and settings files.
 - No local deletion after upload.
 - No retention on objects, and no bucket creation or bucket configuration.
-- Multipart uploads (32 MiB and over) on AWS are expected to be verified
-  through COMPOSITE part checksums, not a full-object SHA-256. This is
-  reported as "Full-object verification not performed (part verification used
-  instead)".
-- Each run re-hashes every file. Do not run two instances on the same folder.
-  Sized for collections of up to a few tens of GB.
+- Without `--verify`, files changed after collection are not detected (see
+  above).
+- Multipart uploads (32 MiB and over) use COMPOSITE checksums: S3 does not
+  offer full-object SHA-256 for multipart uploads. With `--verify` they are
+  verified through the part checksums and reported as "Full-object
+  verification not performed (part verification used instead)".
+- With `--verify`, each run re-hashes every file that has a `collection.log`
+  hash. Do not run two instances on the same folder. Sized for collections of
+  up to a few tens of GB.
 
 ## For testers
 
 We'd especially like to hear about:
 
-- Uploads to real AWS S3: the `verification` values in `upload-report.json`
-  for both small and large files.
+- Uploads to real AWS S3, with and without `--verify`: the `s3_checksum_*`
+  and `verification` values in `upload-report.json` for both small and large
+  files.
 - Resuming after you pull the network cable, kill the process, or let
   credentials expire.
 - Buckets with and without Object Lock and Versioning, with and without

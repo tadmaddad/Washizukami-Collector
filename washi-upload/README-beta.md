@@ -28,6 +28,7 @@ washi-upload.exe [OPTIONS] <SOURCE_DIR>
   --profile <NAME>      AWS profile (shared config / credentials files)
   --endpoint <URL>      S3-compatible endpoint (MinIO etc., for testing)
   --strict              stop unless Versioning is enabled AND Object Lock is configured
+  --verify              check files against the collection-time hashes in collection.log
   --dry-run             show files / keys / sizes / part plan; no network, nothing written
   --yes                 skip the [y/N] confirmation
   -h, --help / -V, --version
@@ -38,12 +39,14 @@ Example:
 ```powershell
 washi-upload.exe E:\HOSTNAME_ALL_20261203103000 --bucket my-evidence --prefix cases/2026-INC-0142 --dry-run
 washi-upload.exe E:\HOSTNAME_ALL_20261203103000 --bucket my-evidence --prefix cases/2026-INC-0142
+washi-upload.exe E:\HOSTNAME_ALL_20261203103000 --bucket my-evidence --prefix cases/2026-INC-0142 --verify
 ```
 
-Exit codes: `0` means everything was uploaded and verified. `1` means the run
-could not proceed (credentials, connection, `--strict`, arguments or state
-file). `2` means some files are unfinished or failed verification; run the
-same command again to resume.
+Exit codes: `0` means every file was uploaded (and, with `--verify`, every file
+with a `collection.log` hash was verified). `1` means the run could not proceed
+(credentials, connection, `--strict`, arguments or state file). `2` means some
+files are unfinished or failed verification; run the same command again to
+resume.
 
 ## Credentials (never saved)
 
@@ -77,18 +80,29 @@ washi-upload never creates buckets, changes bucket settings or sets retention.
 
 ## Integrity and resume
 
-- Every file is hashed (SHA-256) and compared with `collection.log`. A file
-  that no longer matches is **not uploaded** and is reported as failed. Files
-  without an `[OK]` line (for example `memory.dmp`) get a hash computed at
-  upload. The source of each reference hash is recorded as `collection_log`
-  or `computed_at_upload`.
-- After each upload the checksum is read back from S3 and compared. For
-  multipart uploads (32 MiB and over), AWS is expected to provide a COMPOSITE
-  (part-based) checksum. That is recorded as "Full-object verification not
-  performed (part verification used instead)" and is never silent.
+- Every upload carries a SHA-256 checksum that S3 checks on receipt. S3's
+  checksum for each file is always recorded in `upload-report.json`
+  (multipart uploads of 32 MiB and over use COMPOSITE, part-based checksums).
+- The only reference hash is the collection-time SHA-256 in `collection.log`.
+  It is copied into the report as `sha256_expected` where the file can be
+  matched (`sha256_source: collection_log`). Otherwise `sha256_source` is
+  `none` (for example `memory.dmp`). washi-upload never makes a reference
+  hash of its own.
+- **Hashes are compared only with `--verify`.** By default, a file that
+  changed after collection is **not detected** and is uploaded as it is.
+  Checking for tampering or change is the receiving side's job: after
+  download, compare each file with the collection-time hash in
+  `collection.log`.
+- With `--verify`, each file with a `collection.log` hash is re-hashed before
+  upload. A file that no longer matches is **not uploaded** and is reported
+  as failed (exit 2). After upload, S3's checksum is checked and the file is
+  marked `verified`. Files with `sha256_source: none` are not checked. They
+  are uploaded as they are and reported as "正本なし・照合対象外" (no
+  reference, not verified).
 - Progress is kept in `upload-state.json` in the folder. If anything
-  interrupts the run, run the same command again: verified files are skipped
-  and multipart uploads continue from the parts already in S3.
+  interrupts the run, run the same command again: files already uploaded are
+  confirmed on S3 and skipped, and multipart uploads continue from the parts
+  already in S3.
 - Collected files are only read. washi-upload writes only
   `upload-state.json`, `upload.log` and `upload-report.json`, and never
   touches `collection.log`.
@@ -103,7 +117,8 @@ washi-upload never creates buckets, changes bucket settings or sets retention.
   collect-and-upload kit mode, and settings files.
 - No local deletion after upload.
 - No retention on objects, and no bucket creation or bucket configuration.
-- Each run hashes every file again.
+- Without `--verify`, changed files are not detected (see above). With
+  `--verify`, each run re-hashes every file that has a `collection.log` hash.
 - Do not run two instances on the same folder.
 - Sized for collections up to a few tens of GB.
 

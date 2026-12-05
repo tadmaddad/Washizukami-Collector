@@ -590,7 +590,7 @@ Every change is reviewed and accepted by the maintainer before it lands.
 
 ## Companion Tool: washi-upload (Beta)
 
-`washi-upload` is a separate companion binary that uploads a Washizukami collection folder to Amazon S3. Each file is checked against the SHA-256 recorded in `collection.log`, and an interrupted upload resumes where it stopped.
+`washi-upload` is a separate companion binary that uploads a Washizukami collection folder to Amazon S3. Every upload carries a SHA-256 checksum that S3 checks on receipt. With `--verify`, each file is also checked against the SHA-256 recorded in `collection.log` before upload. An interrupted upload resumes where it stopped.
 Run it on a trusted, networked machine and point it at the collected folder (`washi-upload.exe <SOURCE_DIR> --bucket <NAME>`). Never run it on the target.
 It is a beta release (0.1.0-beta.1). See [docs/washi-upload.md](docs/washi-upload.md) for usage, and download it from [GitHub Releases](https://github.com/tadmaddad/Washizukami-Collector/releases).
 

@@ -588,7 +588,7 @@ Classic 版 Outlook の `.pst` 収集は [`artifacts/custom/outlook.yaml`](artif
 
 ## コンパニオンツール: washi-upload（ベータ版）
 
-`washi-upload` は、Washizukami の収集フォルダを Amazon S3 へアップロードする別バイナリのコンパニオンツールです。各ファイルを `collection.log` の SHA-256 と照合してから送り、中断しても続きから再開できます。
+`washi-upload` は、Washizukami の収集フォルダを Amazon S3 へアップロードする別バイナリのコンパニオンツールです。すべてのアップロードに SHA-256 チェックサムを付け、S3 が受信時に検証します。`--verify` を指定すると、送信前に各ファイルを `collection.log` の SHA-256 とも照合します。中断しても続きから再開できます。
 収集後、外付けディスクを安全なネットワーク接続マシンに移し、収集済みフォルダを指定して実行します（`washi-upload.exe <SOURCE_DIR> --bucket <NAME>`）。調査対象マシン上では実行しません。
 現在はベータ版（0.1.0-beta.1）です。使い方の詳細は [docs/washi-upload.md](docs/washi-upload.md)（英語）、入手は [GitHub Releases](https://github.com/tadmaddad/Washizukami-Collector/releases) から。
 
