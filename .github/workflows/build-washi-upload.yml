@@ -1,0 +1,40 @@
+name: Build washi-upload (beta)
+
+on:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build washi-upload.exe (x86_64-pc-windows-gnu)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain (GNU)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable-x86_64-pc-windows-gnu
+          targets: x86_64-pc-windows-gnu
+      - name: Install MSYS2 / MinGW-w64
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          install: mingw-w64-x86_64-gcc mingw-w64-x86_64-binutils mingw-w64-x86_64-cmake mingw-w64-x86_64-nasm
+      - name: Add MinGW-w64 to PATH
+        run: echo "C:/msys64/mingw64/bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Build washi-upload
+        env:
+          DLLTOOL: C:/msys64/mingw64/bin/dlltool.exe
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: gcc
+        working-directory: washi-upload
+        run: cargo build --release --target x86_64-pc-windows-gnu
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: washi-upload-0.1.0-beta.1
+          path: washi-upload/target/x86_64-pc-windows-gnu/release/washi-upload.exe
