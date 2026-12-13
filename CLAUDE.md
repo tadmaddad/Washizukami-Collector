@@ -57,6 +57,12 @@ NTFSのMFT直接解析でロック中ファイルも収集し、SHA-256付き監
   `cargo test --target x86_64-pc-windows-gnu`、
   `cargo build --release --target x86_64-pc-windows-gnu`。
   ローカルで再現できない検証は、CIの結果を証拠として報告する。
+- CIの対象は本体クレートのみで、`washi-upload/` は含まれない。
+  washi-uploadのWindowsビルドは手動workflow `build-washi-upload.yml`
+  （workflow_dispatch、ビルドのみ）で行い、fmt/clippy/testはPRのCIでは
+  実行されない。washi-uploadを変更した場合は、`washi-upload/` で
+  `cargo fmt --check`、`cargo clippy -- -D warnings`、`cargo test` を
+  ローカル実行し、結果を報告に含めること。
 - DEV-AGENT（Linux）では本体クレートの単体テストがコンパイルできない
   既知の問題がある（main由来）。ローカルで本体テストが通ったとは
   報告しないこと。`washi-upload/` のテストはLinuxで実行できる。
