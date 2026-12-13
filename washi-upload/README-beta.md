@@ -46,7 +46,8 @@ Exit codes: `0` means every file was uploaded (and, with `--verify`, every file
 with a `collection.log` hash was verified). `1` means the run could not proceed
 (credentials, connection, `--strict`, arguments or state file). `2` means some
 files are unfinished or failed verification; run the same command again to
-resume.
+resume. `130` means the run was stopped with Ctrl+C (`upload.log` ends with an
+`INTERRUPTED` line); run the same command again to resume.
 
 ## Credentials (never saved)
 

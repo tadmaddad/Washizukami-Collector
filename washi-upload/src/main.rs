@@ -393,7 +393,8 @@ fn print_plan(p: &Prepared, verbose_list: bool, verify: bool) {
 }
 
 async fn run_upload(cli: Cli, prep: Prepared, started: Times) -> Result<i32> {
-    let log = UploadLog::open(&prep.source);
+    let log = std::sync::Arc::new(UploadLog::open(&prep.source));
+    watch_ctrl_c(std::sync::Arc::clone(&log));
     let dest = prep.destination.clone();
     let d = &dest;
     log.line(&format!(
@@ -639,6 +640,33 @@ async fn run_upload(cli: Cli, prep: Prepared, started: Times) -> Result<i32> {
         }
         None => Ok(ctx.finish(&st, &client).await),
     }
+}
+
+/// On Ctrl+C (SIGINT on Unix, CTRL_C_EVENT on Windows), mark upload.log and
+/// exit with 130, as an unhandled SIGINT would. The handler first waits for
+/// any upload-state.json save in progress to finish and keeps new ones from
+/// starting, so the state file is left exactly as the last completed save
+/// wrote it; resume works from it as before. Not covered: signals that cannot
+/// be caught (SIGKILL, power loss), SIGTERM/SIGHUP, and on Windows
+/// CTRL_BREAK or closing the console window.
+fn watch_ctrl_c(log: std::sync::Arc<UploadLog>) {
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_err() {
+            return; // could not listen: Ctrl+C keeps its default behaviour
+        }
+        // Blocking waits (save lock, log lock, fsync): off the async workers.
+        let _ = tokio::task::spawn_blocking(move || {
+            let _saves = state::hold_saves();
+            let _log = log.last_line(uplog::INTERRUPTED_MSG);
+            eprintln!(
+                "\n  Interrupted (Ctrl+C). Progress so far, if any, is in {}: run the same\n  \
+                 command again to resume.",
+                plan::STATE_FILE
+            );
+            std::process::exit(130);
+        })
+        .await;
+    });
 }
 
 fn status_word(s: Status) -> &'static str {

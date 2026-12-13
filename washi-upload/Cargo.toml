@@ -33,7 +33,7 @@ aws-sdk-s3 = { version = "1.100", default-features = false, features = [
     "rt-tokio",
 ] }
 aws-credential-types = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "signal"] }
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

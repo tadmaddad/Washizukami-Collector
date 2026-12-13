@@ -7,10 +7,22 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
 
 use crate::plan::{STATE_BAK_FILE, STATE_FILE, STATE_TMP_FILE};
 
 pub const SCHEMA_VERSION: u32 = 1;
+
+/// Held for the whole of [`save`]. The Ctrl+C handler takes it before the
+/// process exits, so an interrupt never stops a save between its steps
+/// (`.tmp` written, renamed, `.bak` removed).
+static SAVE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Wait until no save is in progress and keep further saves from starting
+/// for as long as the guard lives.
+pub fn hold_saves() -> MutexGuard<'static, ()> {
+    SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Destination {
@@ -186,6 +198,7 @@ pub fn load(dir: &Path) -> Result<Loaded> {
 /// `.bak` holds a complete state; `load` refuses to guess if only `.bak` is
 /// present.
 pub fn save(dir: &Path, state: &mut UploadState) -> Result<()> {
+    let _saving = hold_saves();
     state.updated_utc = now_utc();
     let json = serde_json::to_vec_pretty(state)?;
     let tmp = dir.join(STATE_TMP_FILE);
@@ -249,6 +262,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// While the interrupt handler holds the save lock, a save does not
+    /// start; it completes once the lock is released.
+    #[test]
+    fn save_waits_while_saves_are_held() {
+        let d = tmpdir("hold");
+        let guard = hold_saves();
+        let dir = d.clone();
+        let t = std::thread::spawn(move || save(&dir, &mut sample()).unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!d.join(STATE_FILE).exists());
+        assert!(!d.join(STATE_TMP_FILE).exists());
+        drop(guard);
+        t.join().unwrap();
+        assert!(matches!(load(&d).unwrap(), Loaded::Found(_)));
     }
 
     fn sample() -> UploadState {
