@@ -66,9 +66,10 @@ again to resume.
 
 - On the destination prefix: `s3:PutObject`, `s3:GetObject`,
   `s3:GetObjectAttributes` (plus the `...Version...` variants on versioned
-  buckets), `s3:AbortMultipartUpload` and `s3:ListMultipartUploadParts`.
+  buckets) and `s3:ListMultipartUploadParts`.
 - On the bucket: `s3:ListBucketMultipartUploads`, `s3:GetBucketVersioning` and
-  `s3:GetBucketObjectLockConfiguration`.
+  `s3:GetBucketObjectLockConfiguration` (the IAM action for the
+  `GetObjectLockConfiguration` API).
 - **No delete permission is needed.**
 
 ## Object Lock / Versioning
@@ -78,6 +79,13 @@ status and whether Object Lock is configured. **It works without Object
 Lock.** By default a missing setting only produces a warning. With `--strict`
 it stops before uploading anything (exit 1) unless both are confirmed.
 washi-upload never creates buckets, changes bucket settings or sets retention.
+
+**You provide the bucket** in your own AWS account, configured before the
+first upload. For WORM protection, enable Object Lock when you create the
+bucket (this turns Versioning on automatically). Object Lock can also be
+enabled later on an existing bucket once Versioning is enabled, but it never
+protects objects already in the bucket, and neither setting can be turned off
+again.
 
 ## Integrity and resume
 

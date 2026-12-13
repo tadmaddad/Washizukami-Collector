@@ -125,6 +125,7 @@ rejected. Empty folders are not represented in S3.
 | `0` | Every file uploaded (with `--verify`: every file with a `collection.log` hash also verified), and the report uploaded. |
 | `1` | The run could not proceed: credentials rejected or expired, connection impossible, `--strict` stop, bad arguments, unreadable or mismatched state file. |
 | `2` | Some files are not finished, or (with `--verify`) failed verification. Run the same command again to resume. |
+| `130` | Stopped with Ctrl+C. No report is written. Run the same command again to resume. |
 
 ---
 
@@ -158,14 +159,15 @@ On the destination prefix (`arn:aws:s3:::BUCKET/PREFIX/*`):
 - `s3:GetObject`, `s3:GetObjectAttributes` (and `s3:GetObjectVersion`,
   `s3:GetObjectVersionAttributes` on versioned buckets). These are used to read
   back object size and checksum.
-- `s3:AbortMultipartUpload`
 - `s3:ListMultipartUploadParts`
 
 On the bucket (`arn:aws:s3:::BUCKET`):
 
 - `s3:ListBucketMultipartUploads`
 - `s3:GetBucketVersioning`
-- `s3:GetBucketObjectLockConfiguration`
+- `s3:GetBucketObjectLockConfiguration` (the IAM action for the
+  `GetObjectLockConfiguration` API; without it the Object Lock check reports
+  `unknown` and `--strict` stops)
 
 No delete permission is needed. `washi-upload` never deletes objects and never
 aborts multipart uploads itself.
@@ -334,7 +336,10 @@ is uploaded again (on a versioned bucket, the earlier versions are kept).
   same style as `collection.log`
   (`[2026-12-03T21:41:07+09:00] [S3  ] UPLOADED  ...`). It records the start,
   destination, whether `--verify` was used, bucket checks, the result for each
-  file, warnings, errors and the summary.
+  file, warnings, errors and the summary. A run stopped with Ctrl+C ends
+  with a timestamped `INTERRUPTED` line instead of `END`; run the same command
+  again to resume. A run killed outright (SIGKILL, power loss) leaves no
+  marker: the log simply stops.
 - `upload-report.json` is the machine-readable report. It contains:
     - the tool version, start and end times (UTC and local), the host, the
       exit code and `verify_performed`;
@@ -367,6 +372,13 @@ whether Object Lock is configured, and records the result in both
 `washi-upload` does not create buckets, enable Versioning or Object Lock, or
 set retention on objects. Those are bucket-owner decisions; configure them
 beforehand if you need WORM protection.
+
+**The bucket is yours to provide.** Create it in your own AWS account and
+configure it before the first upload. For WORM protection, enable Object Lock
+when you create the bucket: Versioning is then turned on automatically.
+Object Lock can also be enabled later on an existing bucket once Versioning
+is enabled, but it does not protect objects already in the bucket, and
+neither Object Lock nor Versioning can be turned off again.
 
 ---
 
