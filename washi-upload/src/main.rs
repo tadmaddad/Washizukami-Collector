@@ -831,8 +831,8 @@ impl RunCtx<'_> {
         let r = self.build_report(st, code, fatal);
         self.write_report(&r);
         self.log.line(&format!(
-            "END       exit={code}  uploaded={} verified={} failed={} incomplete={}  (report kept locally only; not uploaded)",
-            r.totals.uploaded, r.totals.verified, r.totals.failed, r.totals.incomplete
+            "END       exit={code}  {}  (report kept locally only; not uploaded)",
+            report::count_fields(&r.totals)
         ));
         self.log.sync();
         print_summary(&r);
@@ -845,12 +845,8 @@ impl RunCtx<'_> {
         let r = self.build_report(Some(st), code, None);
         let report_ok = self.write_report(&r);
         self.log.line(&format!(
-            "END       exit={code}  files={} uploaded={} verified={} failed={} incomplete={} bytes={}",
-            r.totals.files,
-            r.totals.uploaded,
-            r.totals.verified,
-            r.totals.failed,
-            r.totals.incomplete,
+            "END       exit={code}  {} bytes={}",
+            report::count_fields(&r.totals),
             r.totals.bytes_total
         ));
         self.log.sync();
@@ -925,25 +921,44 @@ impl RunCtx<'_> {
     }
 }
 
+/// The count lines of the console summary. The file categories are the ones
+/// upload.log's END line uses (`report::count_fields`): disjoint, adding up to
+/// Files. "Uploaded" is uploaded and not verified; "Verified" is uploaded and
+/// verified.
+fn summary_count_lines(t: &report::Totals, verify: bool) -> Vec<String> {
+    vec![
+        format!(
+            "  Files      : {}  ({})",
+            t.files,
+            human_bytes(t.bytes_total)
+        ),
+        format!("  Uploaded   : {}  (not verified)", t.uploaded),
+        if verify {
+            format!(
+                "  Verified   : {}  ({})",
+                t.verified,
+                human_bytes(t.bytes_verified)
+            )
+        } else {
+            format!("  Verified   : {}  (--verify not given)", t.verified)
+        },
+        format!("  Failed     : {}", t.failed),
+        format!("  Incomplete : {}", t.incomplete),
+        format!(
+            "  On S3      : {} of {}  (uploaded + verified)",
+            human_bytes(t.bytes_uploaded),
+            human_bytes(t.bytes_total)
+        ),
+    ]
+}
+
 fn print_summary(r: &Report) {
     let t = &r.totals;
     println!();
     println!("  ── Summary ──────────────────────────────────────────");
-    println!("  Files      : {}", t.files);
-    println!(
-        "  Uploaded   : {}  ({})",
-        t.uploaded + t.verified,
-        human_bytes(t.bytes_uploaded)
-    );
-    if r.verify_performed {
-        println!(
-            "  Verified   : {}  ({})",
-            t.verified,
-            human_bytes(t.bytes_verified)
-        );
+    for line in summary_count_lines(t, r.verify_performed) {
+        println!("{line}");
     }
-    println!("  Failed     : {}", t.failed);
-    println!("  Incomplete : {}", t.incomplete);
     println!(
         "  SHA-256 reference: {} from collection.log, {} none",
         t.sha256_from_collection_log, t.sha256_source_none
@@ -997,6 +1012,49 @@ mod tests {
         assert!(c.verify && !c.strict);
         let c = Cli::try_parse_from(["washi-upload", "DIR", "--strict"]).unwrap();
         assert!(!c.verify && c.strict);
+    }
+
+    /// The console summary and upload.log's END line give every category the
+    /// same number (real-S3 run S3: console said Uploaded 3, log uploaded=2).
+    #[test]
+    fn summary_counts_match_end_line() {
+        let t = report::Totals {
+            files: 5,
+            uploaded: 2,
+            verified: 1,
+            failed: 2,
+            incomplete: 0,
+            ..Default::default()
+        };
+        let end = report::count_fields(&t);
+        let lines = summary_count_lines(&t, true);
+        for (label, key) in [
+            ("Files", "files"),
+            ("Uploaded", "uploaded"),
+            ("Verified", "verified"),
+            ("Failed", "failed"),
+            ("Incomplete", "incomplete"),
+        ] {
+            let console: usize = lines
+                .iter()
+                .find_map(|l| l.trim_start().strip_prefix(label))
+                .and_then(|rest| rest.trim_start().strip_prefix(':'))
+                .and_then(|rest| rest.split_whitespace().next())
+                .and_then(|n| n.parse().ok())
+                .unwrap_or_else(|| panic!("no {label} line in {lines:?}"));
+            let logged: usize = end
+                .split_whitespace()
+                .find_map(|kv| kv.strip_prefix(&format!("{key}=")))
+                .and_then(|n| n.parse().ok())
+                .unwrap_or_else(|| panic!("no {key}= in {end}"));
+            assert_eq!(console, logged, "{label} vs {key}=");
+        }
+        // The default run shows Verified as well, so the two never diverge.
+        assert!(
+            summary_count_lines(&t, false)
+                .iter()
+                .any(|l| l.contains("Verified   : 1"))
+        );
     }
 
     #[test]

@@ -229,6 +229,18 @@ pub fn totals(entries: &[FileEntry]) -> Totals {
     t
 }
 
+/// The per-file counts as `key=value` pairs, for upload.log's END line. The
+/// console summary prints the same four categories from the same [`Totals`]
+/// (see `print_summary`), so both always show the same numbers. The categories
+/// are disjoint and add up to `files`: `uploaded` means uploaded and not
+/// verified, `verified` means uploaded and verified.
+pub fn count_fields(t: &Totals) -> String {
+    format!(
+        "files={} uploaded={} verified={} failed={} incomplete={}",
+        t.files, t.uploaded, t.verified, t.failed, t.incomplete
+    )
+}
+
 /// A file counts as finished when it is verified, or uploaded with nothing
 /// left to do (an upload `--verify` could not verify carries an error).
 pub fn is_finished(f: &FileState) -> bool {
@@ -307,6 +319,30 @@ mod tests {
         assert_eq!(t.sha256_source_none, 1);
         // The S3 checksum is reported whether or not anything was verified.
         assert_eq!(e[0].s3_checksum_sha256.as_deref(), Some("sum"));
+    }
+
+    /// Real-S3 run S3: one file verified, two uploaded without a reference,
+    /// two failed. The console used to say "Uploaded: 3" (uploaded + verified)
+    /// while the END line said "uploaded=2 verified=1".
+    #[test]
+    fn count_fields_categories_are_disjoint() {
+        let files = [
+            file(Status::Uploaded, HashSource::None, None),
+            file(Status::Uploaded, HashSource::None, None),
+            file(Status::Verified, HashSource::CollectionLog, None),
+            file(Status::Failed, HashSource::CollectionLog, Some("changed")),
+            file(Status::Failed, HashSource::CollectionLog, Some("timeout")),
+        ];
+        let e: Vec<FileEntry> = files
+            .iter()
+            .map(|f| FileEntry::from_state(f, true))
+            .collect();
+        let t = totals(&e);
+        assert_eq!(
+            count_fields(&t),
+            "files=5 uploaded=2 verified=1 failed=2 incomplete=0"
+        );
+        assert_eq!(t.uploaded + t.verified + t.failed + t.incomplete, t.files);
     }
 
     #[test]
