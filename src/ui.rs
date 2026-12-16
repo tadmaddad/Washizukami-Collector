@@ -226,16 +226,25 @@ pub fn print_info(message: &str) {
 // ── Collection summary footer ─────────────────────────────────────────────────
 
 /// Print the collection summary footer.
+///
+/// `n_network` (network paths not opened) is part of `n_skip` and is shown
+/// as a breakdown when non-zero.
 pub fn print_summary(
     n_ok: usize,
     n_skip: usize,
     n_fail: usize,
+    n_network: usize,
     output_base: &Path,
     log_path: &Path,
 ) {
+    let network_note = if n_network > 0 {
+        format!(" (network, not opened: {n_network})")
+    } else {
+        String::new()
+    };
     println!("{}", sep());
     println!(
-        "  ✨  {}  ·  OK {}  ·  Skipped {}  ·  Failed {}",
+        "  ✨  {}  ·  OK {}  ·  Skipped {}{}  ·  Failed {}",
         "Collection complete".bold(),
         n_ok.to_string().green(),
         if n_skip > 0 {
@@ -243,6 +252,7 @@ pub fn print_summary(
         } else {
             n_skip.to_string().normal()
         },
+        network_note,
         if n_fail > 0 {
             n_fail.to_string().red()
         } else {
@@ -272,8 +282,22 @@ pub fn print_scan_match(path: &Path, rules: &[String]) {
 }
 
 /// Print the YARA scan summary footer.
-pub fn print_scan_summary(n_targets: usize, n_matches: usize, zip_path: Option<&Path>) {
+///
+/// `n_network` targets were network paths and were not scanned or opened.
+pub fn print_scan_summary(
+    n_targets: usize,
+    n_matches: usize,
+    n_network: usize,
+    zip_path: Option<&Path>,
+) {
     println!("{}", sep());
+    if n_network > 0 {
+        println!(
+            "  {}  {}",
+            "⚠".yellow(),
+            format!("{n_network} network path(s) not opened (unverified)").yellow(),
+        );
+    }
     if n_matches == 0 {
         println!(
             "  {}  {}  ·  {} of {} target(s) matched",
@@ -327,12 +351,26 @@ pub fn print_dry_no_match(category: &str, name: &str, pattern: &str) {
     );
 }
 
+/// Print a network path that will not be opened (dry-run mode).
+pub fn print_dry_network(category: &str, name: &str, reason: &str, path: &str) {
+    println!(
+        "  {}  [{:<10}]  {:>10}  {}  {}  {}",
+        "⚠".yellow(),
+        category,
+        "NETWORK",
+        name,
+        path.dimmed(),
+        format!("(unverified: {reason}, not opened)").yellow(),
+    );
+}
+
 /// Print the dry-run summary.
 pub fn print_dry_summary(
     definition_count: usize,
     path_count: usize,
     total_bytes: u64,
     unknown_count: usize,
+    network_count: usize,
 ) {
     println!("{}", sep());
     println!(
@@ -341,6 +379,13 @@ pub fn print_dry_summary(
         definition_count,
         path_count.to_string().bold(),
     );
+    if network_count > 0 {
+        println!(
+            "     {}  {}",
+            "Network   ".dimmed(),
+            format!("{network_count} network path(s) not opened (unverified)").yellow(),
+        );
+    }
     if total_bytes > 0 || unknown_count > 0 {
         let unknown_note = if unknown_count > 0 {
             format!(" (+{unknown_count} unknown)")

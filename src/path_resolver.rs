@@ -30,6 +30,8 @@ use anyhow::{Context, Result};
 use glob::{MatchOptions, Pattern};
 use std::path::PathBuf;
 
+use crate::netpath::{self, BlockedPath};
+
 /// Expand `%VAR%`, `$VAR`, and `${VAR}` style environment variable references
 /// in a path string.
 ///
@@ -141,10 +143,51 @@ pub fn expand_env_vars(path: &str) -> String {
 ///   file contents, so a directory match could only ever produce a failure.
 ///   This lets recursive patterns like `...\attachments\**\*` be written
 ///   without polluting the results with the intermediate directories.
-pub fn resolve_path(raw_path: &str) -> Result<Vec<PathBuf>> {
+///
+/// ### Network paths
+///
+/// Network paths are never opened (see [`crate::netpath`]). The expanded
+/// path is checked *before* any glob expansion, so a network pattern is never
+/// enumerated; every expanded result is checked again. Blocked paths are
+/// returned in [`Resolved::blocked`] for the caller to log as unverified.
+pub fn resolve_path(raw_path: &str) -> Result<Resolved> {
     let expanded = expand_env_vars(raw_path);
 
-    let has_glob = contains_glob_metacharacters(&expanded);
+    if let Some(reason) = netpath::check(&expanded) {
+        return Ok(Resolved {
+            paths: Vec::new(),
+            blocked: vec![BlockedPath {
+                path: expanded,
+                reason,
+            }],
+        });
+    }
+
+    let mut out = Resolved::default();
+    for path in expand_local_path(&expanded)? {
+        match netpath::check(&path.to_string_lossy()) {
+            Some(reason) => out.blocked.push(BlockedPath {
+                path: path.to_string_lossy().into_owned(),
+                reason,
+            }),
+            None => out.paths.push(path),
+        }
+    }
+    Ok(out)
+}
+
+/// Result of [`resolve_path`].
+#[derive(Debug, Default)]
+pub struct Resolved {
+    /// Local paths to collect.
+    pub paths: Vec<PathBuf>,
+    /// Network paths that were not opened (logged as unverified).
+    pub blocked: Vec<BlockedPath>,
+}
+
+/// Expand an already env-expanded, already network-checked path.
+fn expand_local_path(expanded: &str) -> Result<Vec<PathBuf>> {
+    let has_glob = contains_glob_metacharacters(expanded);
 
     if !has_glob {
         return Ok(vec![PathBuf::from(expanded)]);
@@ -153,15 +196,15 @@ pub fn resolve_path(raw_path: &str) -> Result<Vec<PathBuf>> {
     // Windows device-namespace paths (e.g. \\?\GLOBALROOT\...) do not play
     // well with glob crate's UNC-oriented prefix handling. Expand them by
     // traversing directories component-by-component.
-    if is_device_namespace_path(&expanded) {
-        let mut results = resolve_device_glob_path(&expanded)?;
+    if is_device_namespace_path(expanded) {
+        let mut results = resolve_device_glob_path(expanded)?;
         results.retain(|p| !p.is_dir());
         return Ok(results);
     }
 
     // Normalise Windows backslashes to forward slashes so the glob engine
     // treats them as path separators rather than escape characters.
-    let pattern = glob_pattern(&expanded);
+    let pattern = glob_pattern(expanded);
 
     let opts = glob::MatchOptions {
         // NTFS is case-insensitive; honour that in pattern matching.
@@ -394,7 +437,9 @@ mod tests {
 
     #[test]
     fn no_glob_returns_single_path() {
-        let paths = resolve_path("C:\\Windows\\System32\\notepad.exe").unwrap();
+        let paths = resolve_path("C:\\Windows\\System32\\notepad.exe")
+            .unwrap()
+            .paths;
         assert_eq!(paths.len(), 1);
         assert_eq!(
             paths[0],
@@ -412,7 +457,7 @@ mod tests {
 
         // Verify both backslash-style (Windows) and forward-slash patterns work.
         let pattern = format!("{}\\*.txt", tmp.to_string_lossy());
-        let paths = resolve_path(&pattern).unwrap();
+        let paths = resolve_path(&pattern).unwrap().paths;
 
         assert_eq!(paths.len(), 2, "expected 2 .txt files");
         for p in &paths {
@@ -443,7 +488,7 @@ mod tests {
         std::fs::write(tmp.join("NTUSER.DAT"), b"root").unwrap();
 
         let pattern = format!("{}\\*\\NTUSER.DAT", tmp.to_string_lossy());
-        let mut paths = resolve_path(&pattern).unwrap();
+        let mut paths = resolve_path(&pattern).unwrap().paths;
         paths.sort();
 
         assert_eq!(
@@ -475,7 +520,7 @@ mod tests {
 
         // `*` should NOT descend into `a/b/file.txt` — only `**` would do that.
         let pattern = format!("{}\\*\\file.txt", tmp.to_string_lossy());
-        let paths = resolve_path(&pattern).unwrap();
+        let paths = resolve_path(&pattern).unwrap().paths;
         assert!(
             paths.is_empty(),
             "`*` should not match two levels deep: {:?}",
@@ -511,7 +556,7 @@ mod tests {
         std::fs::write(deep.join("notes.txt"), b"x").unwrap();
 
         let pattern = format!("{}\\**\\rollout-*.jsonl", tmp.to_string_lossy());
-        let mut paths = resolve_path(&pattern).unwrap();
+        let mut paths = resolve_path(&pattern).unwrap().paths;
         paths.sort();
 
         assert_eq!(
@@ -549,7 +594,7 @@ mod tests {
         std::fs::write(nested.join("deep.bin"), b"d").unwrap();
 
         let pattern = format!("{}\\**\\*", tmp.to_string_lossy());
-        let paths = resolve_path(&pattern).unwrap();
+        let paths = resolve_path(&pattern).unwrap().paths;
 
         assert_eq!(
             paths.len(),
@@ -579,7 +624,7 @@ mod tests {
         std::fs::write(tmp.join("file.txt"), b"f").unwrap();
 
         let pattern = format!("{}\\*", tmp.to_string_lossy());
-        let paths = resolve_path(&pattern).unwrap();
+        let paths = resolve_path(&pattern).unwrap().paths;
 
         assert_eq!(
             paths.len(),
@@ -663,5 +708,43 @@ mod tests {
 
         let paths = expand_device_segments(tmp, &["*".to_owned()]).unwrap();
         assert!(paths.is_empty());
+    }
+
+    #[test]
+    fn network_path_is_blocked_before_glob() {
+        for raw in [
+            r"\\server\share\logs\*.log",
+            "//server/share/app.log",
+            r"\\?\UNC\server\share\**\*",
+            r"\/server\share\x",
+        ] {
+            let r = resolve_path(raw).unwrap();
+            assert!(r.paths.is_empty(), "{raw}");
+            assert_eq!(r.blocked.len(), 1, "{raw}");
+            assert_eq!(r.blocked[0].path, raw);
+            assert_eq!(r.blocked[0].reason, netpath::REASON_UNC);
+        }
+    }
+
+    #[test]
+    fn env_var_expanding_to_unc_is_blocked() {
+        unsafe { std::env::set_var("TEST_CDIR_NETHOME", r"\\fileserver\home\alice") };
+        let r = resolve_path(r"%TEST_CDIR_NETHOME%\NTUSER.DAT").unwrap();
+        assert!(r.paths.is_empty());
+        assert_eq!(r.blocked[0].path, r"\\fileserver\home\alice\NTUSER.DAT");
+    }
+
+    #[test]
+    fn local_and_snapshot_paths_are_not_blocked() {
+        for raw in [
+            r"C:\Windows\System32\config\SAM",
+            r"\\?\C:\Windows\x.exe",
+            r"relative\file.txt",
+            r"\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy3\Windows\System32\config\SAM",
+        ] {
+            let r = resolve_path(raw).unwrap();
+            assert!(r.blocked.is_empty(), "{raw}");
+            assert_eq!(r.paths, vec![std::path::PathBuf::from(raw)]);
+        }
     }
 }

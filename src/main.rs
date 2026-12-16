@@ -2,6 +2,7 @@ mod collector;
 mod config;
 mod exttools;
 mod logger;
+mod netpath;
 mod ntfs_reader;
 mod path_resolver;
 mod privileges;
@@ -14,6 +15,7 @@ use chrono::Local;
 use clap::{Parser, Subcommand};
 use collector::{CollectionStatus, RawCollector, collect_artifact};
 use config::CollectionFilter;
+use netpath::BlockedPath;
 use ntfs_reader::NtfsReader;
 use std::collections::HashSet;
 use std::io::Write;
@@ -104,6 +106,8 @@ const ALL_NTFS_DRIVES_TOKEN: &str = "%AllNtfsDrives%";
 struct NtfsDriveDiscovery {
     ntfs: Vec<char>,
     skipped: Vec<char>,
+    /// Drive letters mapped to a network location: never accessed.
+    network: Vec<char>,
 }
 
 // ── Entry point ───────────────────────────────────────────────────────────────
@@ -245,6 +249,18 @@ fn run(no_args: bool) -> Result<()> {
         &output_base.join("collection.log"),
     );
 
+    // The output directory is the one path allowed on the network: the
+    // operator chose it. Say so on screen and in the log.
+    let output_network_warning = netpath::check(&output_base.to_string_lossy()).map(|reason| {
+        format!(
+            "output directory is a network location ({reason}): {} — allowed; input paths on the network are never opened",
+            output_base.display()
+        )
+    });
+    if let Some(msg) = &output_network_warning {
+        ui::print_warn(msg);
+    }
+
     // ── Dry-run path: resolve and print, then exit ───────────────────────────
     if cli.dry_run {
         report_drive_discovery(drive_discovery.as_ref(), false, None);
@@ -261,6 +277,9 @@ fn run(no_args: bool) -> Result<()> {
 
     // ── Open audit log ───────────────────────────────────────────────────────
     let mut audit = logger::AuditLogger::new(&output_base)?;
+    if let Some(msg) = &output_network_warning {
+        audit.log_warn(msg);
+    }
 
     report_drive_discovery(drive_discovery.as_ref(), true, Some(&mut audit));
 
@@ -277,6 +296,8 @@ fn run(no_args: bool) -> Result<()> {
     let mut n_ok: usize = 0;
     let mut n_skip: usize = 0;
     let mut n_fail: usize = 0;
+    // Network paths not opened (included in n_skip).
+    let mut n_network: usize = 0;
 
     // Category-level accumulators (used in default / non-verbose mode).
     let mut current_cat: Option<String> = None;
@@ -324,29 +345,47 @@ fn run(no_args: bool) -> Result<()> {
         }
 
         for target_path in target_paths {
-            let (resolved, pattern_count, expanded_target_path) =
-                match resolve_source_paths_with_patterns(&target_path, cli.vss) {
-                    Ok(value) => value,
-                    Err(e) => {
-                        if cli.verbose {
-                            ui::print_warn(&format!(
-                                "path resolution failed for '{}': {:#}",
-                                def.name, e
-                            ));
-                        }
-                        audit.log_warn(&format!(
+            let SourceResolution {
+                paths: resolved,
+                pattern_count,
+                expanded: expanded_target_path,
+                blocked,
+            } = match resolve_source_paths_with_patterns(&target_path, cli.vss) {
+                Ok(value) => value,
+                Err(e) => {
+                    if cli.verbose {
+                        ui::print_warn(&format!(
                             "path resolution failed for '{}': {:#}",
                             def.name, e
                         ));
-                        n_fail += 1;
-                        if seen_failed.insert(def.category.clone()) {
-                            failed_cats.push(def.category.clone());
-                        }
-                        continue;
                     }
-                };
+                    audit.log_warn(&format!(
+                        "path resolution failed for '{}': {:#}",
+                        def.name, e
+                    ));
+                    n_fail += 1;
+                    if seen_failed.insert(def.category.clone()) {
+                        failed_cats.push(def.category.clone());
+                    }
+                    continue;
+                }
+            };
 
-            if cli.vss {
+            for b in &blocked {
+                if cli.verbose {
+                    ui::print_skip(
+                        &def.category,
+                        &def.name,
+                        &format!("unverified: {}, not opened: {}", b.reason, b.path),
+                    );
+                }
+                audit.log_unverified(&artifact_origin(def), &b.path, b.reason);
+                n_skip += 1;
+                cat_skip += 1;
+                n_network += 1;
+            }
+
+            if cli.vss && pattern_count > 0 {
                 let msg = format!(
                     "VSS enabled: '{}' expanded to {} pattern(s) [all snapshots + live]",
                     expanded_target_path, pattern_count
@@ -358,6 +397,10 @@ fn run(no_args: bool) -> Result<()> {
             }
 
             if resolved.is_empty() {
+                if !blocked.is_empty() {
+                    // Already recorded above as unverified network paths.
+                    continue;
+                }
                 if cli.verbose {
                     ui::print_skip(
                         &def.category,
@@ -406,6 +449,24 @@ fn run(no_args: bool) -> Result<()> {
                         cat_skip += 1;
                     }
 
+                    CollectionStatus::Unverified(reason) => {
+                        if cli.verbose {
+                            ui::print_skip(
+                                &def.category,
+                                &def.name,
+                                &format!("unverified: {reason}, not opened"),
+                            );
+                        }
+                        audit.log_unverified(
+                            &artifact_origin(def),
+                            &result.source_path.display().to_string(),
+                            reason,
+                        );
+                        n_skip += 1;
+                        cat_skip += 1;
+                        n_network += 1;
+                    }
+
                     CollectionStatus::Failed(reason) => {
                         if cli.verbose {
                             ui::print_fail(&def.category, &def.name, reason);
@@ -434,10 +495,11 @@ fn run(no_args: bool) -> Result<()> {
         n_ok,
         n_skip,
         n_fail,
+        n_network,
         &output_base,
         &output_base.join("collection.log"),
     );
-    audit.log_summary(n_ok, n_skip, n_fail);
+    audit.log_summary(n_ok, n_skip, n_fail, n_network);
 
     // ── Per-category failure warning ─────────────────────────────────────────
     if !failed_cats.is_empty() {
@@ -464,6 +526,7 @@ fn run_dry(
     let mut total_paths: usize = 0;
     let mut total_bytes: u64 = 0;
     let mut unknown_size_count: usize = 0;
+    let mut network_count: usize = 0;
 
     for def in definitions {
         let target_paths = expand_target_paths(&def.target_path, volume, drive_discovery);
@@ -473,19 +536,33 @@ fn run_dry(
         }
 
         for target_path in target_paths {
-            let (resolved, pattern_count, expanded_target_path) =
-                match resolve_source_paths_with_patterns(&target_path, vss_enabled) {
-                    Ok(value) => value,
-                    Err(e) => {
-                        ui::print_warn(&format!(
-                            "path resolution failed for '{}': {:#}",
-                            def.name, e
-                        ));
-                        (vec![], 0, target_path.clone())
+            let SourceResolution {
+                paths: resolved,
+                pattern_count,
+                expanded: expanded_target_path,
+                blocked,
+            } = match resolve_source_paths_with_patterns(&target_path, vss_enabled) {
+                Ok(value) => value,
+                Err(e) => {
+                    ui::print_warn(&format!(
+                        "path resolution failed for '{}': {:#}",
+                        def.name, e
+                    ));
+                    SourceResolution {
+                        paths: vec![],
+                        pattern_count: 0,
+                        expanded: target_path.clone(),
+                        blocked: vec![],
                     }
-                };
+                }
+            };
 
-            if vss_enabled {
+            for b in &blocked {
+                ui::print_dry_network(&def.category, &def.name, b.reason, &b.path);
+                network_count += 1;
+            }
+
+            if vss_enabled && pattern_count > 0 {
                 ui::print_info(&format!(
                     "VSS expanded '{}' to {} pattern(s) [all snapshots + live]",
                     expanded_target_path, pattern_count
@@ -493,9 +570,22 @@ fn run_dry(
             }
 
             if resolved.is_empty() {
-                ui::print_dry_no_match(&def.category, &def.name, &expanded_target_path);
+                if blocked.is_empty() {
+                    ui::print_dry_no_match(&def.category, &def.name, &expanded_target_path);
+                }
             } else {
                 for path in &resolved {
+                    // Never stat a network path, even in a dry run.
+                    if let Some(reason) = netpath::check(&path.to_string_lossy()) {
+                        ui::print_dry_network(
+                            &def.category,
+                            &def.name,
+                            reason,
+                            &path.display().to_string(),
+                        );
+                        network_count += 1;
+                        continue;
+                    }
                     let size_str = match std::fs::metadata(path) {
                         Ok(m) => {
                             let bytes = m.len();
@@ -519,28 +609,68 @@ fn run_dry(
         total_paths,
         total_bytes,
         unknown_size_count,
+        network_count,
     );
 }
 
+/// Paths resolved from one target path.
+struct SourceResolution {
+    paths: Vec<PathBuf>,
+    pattern_count: usize,
+    expanded: String,
+    /// Network paths that were not opened (logged as unverified).
+    blocked: Vec<BlockedPath>,
+}
+
+/// Expand env vars, VSS patterns and globs for one target path.
+///
+/// Network paths are rejected right after env-var expansion, before VSS
+/// lookup or glob expansion touches them, and again on every resolved path
+/// (inside [`path_resolver::resolve_path`]).
 fn resolve_source_paths_with_patterns(
     target_path: &str,
     vss_enabled: bool,
-) -> Result<(Vec<PathBuf>, usize, String)> {
+) -> Result<SourceResolution> {
     let expanded_target_path = path_resolver::expand_env_vars(target_path);
+    if let Some(reason) = netpath::check(&expanded_target_path) {
+        return Ok(SourceResolution {
+            paths: Vec::new(),
+            pattern_count: 0,
+            blocked: vec![BlockedPath {
+                path: expanded_target_path.clone(),
+                reason,
+            }],
+            expanded: expanded_target_path,
+        });
+    }
+
     let patterns = vss::expand_shadow_patterns(&expanded_target_path, vss_enabled)?;
     let pattern_count = patterns.len();
     let mut resolved = Vec::new();
+    let mut blocked = Vec::new();
     let mut seen = HashSet::new();
 
     for pattern in patterns {
-        for path in path_resolver::resolve_path(&pattern)? {
+        let r = path_resolver::resolve_path(&pattern)?;
+        blocked.extend(r.blocked);
+        for path in r.paths {
             if seen.insert(path.clone()) {
                 resolved.push(path);
             }
         }
     }
 
-    Ok((resolved, pattern_count, expanded_target_path))
+    Ok(SourceResolution {
+        paths: resolved,
+        pattern_count,
+        expanded: expanded_target_path,
+        blocked,
+    })
+}
+
+/// Where a collection path came from, for `collection.log`.
+fn artifact_origin(def: &config::ArtifactDefinition) -> String {
+    format!("artifact '{}' [{}]", def.name, def.category)
 }
 
 // ── Volume override ───────────────────────────────────────────────────────────
@@ -602,6 +732,12 @@ fn discover_ntfs_drives() -> NtfsDriveDiscovery {
 
     for drive in 'A'..='Z' {
         let root = format!("{}:\\", drive);
+        // A drive letter mapped to a network location is never accessed,
+        // not even to test whether it exists.
+        if netpath::check(&root).is_some() {
+            discovery.network.push(drive);
+            continue;
+        }
         if !Path::new(&root).exists() {
             continue;
         }
@@ -624,6 +760,20 @@ fn report_drive_discovery(
     let Some(discovery) = discovery else {
         return;
     };
+
+    let network_list = discovery
+        .network
+        .iter()
+        .map(|d| format!("{}:", d))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    // Shown in dry runs too (with_ui is false there).
+    if !discovery.network.is_empty() && (with_ui || audit.is_none()) {
+        ui::print_warn(&format!(
+            "skipping network drives (not opened, unverified): {network_list}"
+        ));
+    }
 
     if with_ui {
         if discovery.ntfs.is_empty() {
@@ -652,6 +802,13 @@ fn report_drive_discovery(
     }
 
     if let Some(ref mut logger) = audit {
+        for d in &discovery.network {
+            logger.log_unverified(
+                "%AllNtfsDrives% drive enumeration",
+                &format!("{d}:\\"),
+                netpath::REASON_MAPPED_DRIVE,
+            );
+        }
         if discovery.ntfs.is_empty() {
             logger.log_warn("no NTFS drives detected for %AllNtfsDrives%");
         } else {

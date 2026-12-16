@@ -2,6 +2,8 @@ use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use crate::netpath;
+
 // ── Public types ──────────────────────────────────────────────────────────────
 
 /// Arguments for the `scan` subcommand.
@@ -9,6 +11,14 @@ pub struct ScanArgs {
     pub yara_path: PathBuf,
     pub rules: PathBuf,
     pub output: PathBuf,
+}
+
+/// A scan target and where it was found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistenceTarget {
+    pub path: PathBuf,
+    /// e.g. `HKLM Run key`, `Task C:\Windows\System32\Tasks\Foo`.
+    pub origin: String,
 }
 
 /// A single file that matched one or more YARA rules.
@@ -40,18 +50,19 @@ pub fn run_scan(args: ScanArgs) {
         return;
     }
 
-    // Partition into scannable (absolute path) and skipped (relative/bare name).
-    let (scannable, skipped): (Vec<_>, Vec<_>) = targets.iter().partition(|p| p.is_absolute());
-
-    for path in &skipped {
-        crate::ui::print_warn(&format!("Not an absolute path: {}", path.display()));
+    // Network paths are never opened — not by yr.exe, not by washi. They are
+    // recorded as unverified below. Relative / bare names cannot be scanned.
+    let mut scannable: Vec<&PathBuf> = Vec::new();
+    let mut network: Vec<(&PersistenceTarget, &'static str)> = Vec::new();
+    for t in &targets {
+        if let Some(reason) = netpath::check(&t.path.to_string_lossy()) {
+            network.push((t, reason));
+        } else if t.path.is_absolute() {
+            scannable.push(&t.path);
+        } else {
+            crate::ui::print_warn(&format!("Not an absolute path: {}", t.path.display()));
+        }
     }
-
-    if scannable.is_empty() {
-        crate::ui::print_info("No scannable targets after filtering.");
-        return;
-    }
-    crate::ui::print_info(&format!("{} target(s) to scan", scannable.len()));
 
     // ── Open audit log ────────────────────────────────────────────────────────
     if let Err(e) = std::fs::create_dir_all(&args.output) {
@@ -70,9 +81,34 @@ pub fn run_scan(args: ScanArgs) {
         args.output.join("collection.log").display()
     ));
 
+    // The output directory may be on the network: the operator chose it.
+    if let Some(reason) = netpath::check(&args.output.to_string_lossy()) {
+        let msg = format!(
+            "output directory is a network location ({reason}): {} — allowed; input paths on the network are never opened",
+            args.output.display()
+        );
+        crate::ui::print_warn(&msg);
+        audit.log_warn(&msg);
+    }
+
+    for (t, reason) in &network {
+        crate::ui::print_warn(&format!(
+            "Network path not opened (unverified): {}  [{}]",
+            t.path.display(),
+            t.origin
+        ));
+        audit.log_unverified(&t.origin, &t.path.display().to_string(), reason);
+    }
+
+    if scannable.is_empty() {
+        crate::ui::print_info("No scannable targets after filtering.");
+        return;
+    }
+    crate::ui::print_info(&format!("{} target(s) to scan", scannable.len()));
+
     // ── YARA scan ─────────────────────────────────────────────────────────────
     crate::ui::print_info("Running YARA scan…");
-    audit.log_scan_start(&args.yara_path, &args.rules, scannable.len());
+    audit.log_scan_start(&args.yara_path, &args.rules, scannable.len(), network.len());
 
     let matches = run_yara_scan(&args.yara_path, &args.rules, &scannable);
 
@@ -86,7 +122,7 @@ pub fn run_scan(args: ScanArgs) {
     let zip_result = if matches.is_empty() {
         None
     } else {
-        match create_infected_zip(&zip_path, &matches) {
+        match create_infected_zip(&zip_path, &matches, &mut audit) {
             Ok(()) => Some(zip_path.as_path()),
             Err(e) => {
                 crate::ui::print_warn(&format!("infected.zip: {e:#}"));
@@ -95,7 +131,7 @@ pub fn run_scan(args: ScanArgs) {
         }
     };
 
-    crate::ui::print_scan_summary(scannable.len(), matches.len(), zip_result);
+    crate::ui::print_scan_summary(scannable.len(), matches.len(), network.len(), zip_result);
     audit.log_scan_summary(matches.len(), zip_result);
 }
 
@@ -113,18 +149,29 @@ pub fn run_scan(args: ScanArgs) {
 ///   2. Environment-variable–expanded (`%SystemRoot%` → `C:\Windows`, etc.).
 ///   3. Deduplicated (case-sensitive path comparison, first-seen wins).
 ///
-/// Returns a `Vec<PathBuf>` ready to pass to a YARA scanner.
-pub fn collect_persistence_targets() -> Vec<PathBuf> {
+/// Returns the targets with their origin. Nothing is opened here except the
+/// registry and the local task folder; the caller filters network paths.
+pub fn collect_persistence_targets() -> Vec<PersistenceTarget> {
     const RUN_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
 
-    let mut raw: Vec<PathBuf> = Vec::new();
-    raw.extend(collect_run_key_hklm(RUN_KEY));
-    raw.extend(collect_run_key_hkcu(RUN_KEY));
+    let tagged = |paths: Vec<PathBuf>, origin: &str| {
+        paths
+            .into_iter()
+            .map(|path| PersistenceTarget {
+                path,
+                origin: origin.to_owned(),
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let mut raw: Vec<PersistenceTarget> = Vec::new();
+    raw.extend(tagged(collect_run_key_hklm(RUN_KEY), "HKLM Run key"));
+    raw.extend(tagged(collect_run_key_hkcu(RUN_KEY), "HKCU Run key"));
     raw.extend(collect_tasks(r"C:\Windows\System32\Tasks"));
 
     // Deduplicate while preserving insertion order.
     let mut seen: HashSet<PathBuf> = HashSet::new();
-    raw.retain(|p| seen.insert(p.clone()));
+    raw.retain(|t| seen.insert(t.path.clone()));
     raw
 }
 
@@ -253,7 +300,7 @@ fn collect_run_key_windows(
 ///
 /// Task Scheduler stores tasks as XML files with no file extension.
 /// Each `<Exec>` action contains a `<Command>` element with the executable.
-fn collect_tasks(tasks_dir: &str) -> Vec<PathBuf> {
+fn collect_tasks(tasks_dir: &str) -> Vec<PersistenceTarget> {
     let mut paths = Vec::new();
     let dir = Path::new(tasks_dir);
     if dir.is_dir() {
@@ -262,7 +309,7 @@ fn collect_tasks(tasks_dir: &str) -> Vec<PathBuf> {
     paths
 }
 
-fn collect_tasks_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
+fn collect_tasks_recursive(dir: &Path, out: &mut Vec<PersistenceTarget>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -277,7 +324,13 @@ fn collect_tasks_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
             if let Ok(bytes) = std::fs::read(&path)
                 && let Some(content) = decode_task_xml(&bytes)
             {
-                extract_commands_from_xml(&content, out);
+                let mut commands = Vec::new();
+                extract_commands_from_xml(&content, &mut commands);
+                let origin = format!("Task {}", path.display());
+                out.extend(commands.into_iter().map(|p| PersistenceTarget {
+                    path: p,
+                    origin: origin.clone(),
+                }));
             }
         }
     }
@@ -484,21 +537,41 @@ fn run_yara_scan(yara_path: &Path, rules: &Path, targets: &[&PathBuf]) -> Vec<Sc
 /// repositories; password protection can be layered on later once the WDAC
 /// exemption is in place.
 ///
-/// ZIP entry paths use the absolute file path with the drive colon stripped,
-/// avoiding collisions between files from different drives:
-///   `C:\Windows\system32\foo.exe`  →  `C/Windows/system32/foo.exe`
-fn create_infected_zip(zip_path: &Path, matches: &[ScanMatch]) -> anyhow::Result<()> {
+/// The yr.exe output is not trusted: a matched path on the network is not
+/// opened, and every entry name is built by [`zip_entry_name`] (no `..`, `.`,
+/// root or drive colon) and made unique by [`unique_entry_name`]. Each
+/// path → entry mapping is written to the audit log.
+fn create_infected_zip(
+    zip_path: &Path,
+    matches: &[ScanMatch],
+    audit: &mut crate::logger::AuditLogger,
+) -> anyhow::Result<()> {
     let file = std::fs::File::create(zip_path)
         .map_err(|e| anyhow::anyhow!("cannot create '{}': {e}", zip_path.display()))?;
 
     let mut zip = zip::ZipWriter::new(file);
     let options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
+    let mut used: HashSet<String> = HashSet::new();
 
     for m in matches {
-        // Build a collision-free in-archive path from the absolute file path.
-        let raw = m.path.to_string_lossy().replace(':', "").replace('\\', "/");
-        let entry_name = raw.trim_start_matches('/').to_owned();
+        let path_text = m.path.to_string_lossy();
+        if let Some(reason) = netpath::check(&path_text) {
+            eprintln!("[WARN] Network path not opened: {}", m.path.display());
+            audit.log_unverified("yr.exe output (infected.zip)", &path_text, reason);
+            continue;
+        }
+
+        let Some(base_name) = zip_entry_name(&path_text) else {
+            eprintln!("[WARN] No usable archive name for '{}'", m.path.display());
+            audit.log_warn(&format!(
+                "infected.zip: skipped '{}' (no usable entry name)",
+                m.path.display()
+            ));
+            continue;
+        };
+        let entry_name = unique_entry_name(&base_name, &mut used);
+        audit.log_scan_archive_entry(&m.path, &entry_name);
 
         zip.start_file(&entry_name, options)
             .map_err(|e| anyhow::anyhow!("zip entry '{}': {e}", entry_name))?;
@@ -517,6 +590,101 @@ fn create_infected_zip(zip_path: &Path, matches: &[ScanMatch]) -> anyhow::Result
     zip.finish()
         .map_err(|e| anyhow::anyhow!("finalise zip: {e}"))?;
     Ok(())
+}
+
+/// Build a safe in-archive name from a matched file path.
+///
+/// Components are normalised lexically: `\` and `/` both separate, `.` is
+/// dropped, `..` cancels the previous component but never climbs above the
+/// root (the drive letter, or `server/share` of a UNC path), the verbatim
+/// prefixes `\\?\`, `\\.\` and `\\?\UNC\` are removed, the drive colon is
+/// dropped (`C:` → `C`) and any other `:` becomes `_`. Returns `None` when
+/// nothing is left.
+///
+///   `C:\Windows\system32\foo.exe`  →  `C/Windows/system32/foo.exe`
+fn zip_entry_name(path: &str) -> Option<String> {
+    let norm = path.replace('/', "\\");
+    let upper = norm.to_ascii_uppercase();
+
+    let mut rest: &str = &norm;
+    let mut unc = false;
+    if upper.starts_with(r"\\?\") || upper.starts_with(r"\\.\") || upper.starts_with(r"\??\") {
+        rest = &norm[4..];
+        if rest.to_ascii_uppercase().starts_with(r"UNC\") {
+            rest = &rest[4..];
+            unc = true;
+        }
+    } else if norm.starts_with(r"\\") {
+        unc = true;
+    }
+
+    // Components that form the root and can never be cancelled by `..`.
+    let root_target = if unc { 2 } else { 1 };
+    let mut root_len = 0usize;
+    let mut parts: Vec<String> = Vec::new();
+    let mut first = true;
+
+    for comp in rest.split('\\').filter(|c| !c.is_empty()) {
+        let is_first = std::mem::replace(&mut first, false);
+        match comp {
+            "." => continue,
+            ".." => {
+                if parts.len() > root_len {
+                    parts.pop();
+                }
+                continue;
+            }
+            _ => {}
+        }
+
+        let b = comp.as_bytes();
+        let is_drive =
+            !unc && is_first && b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
+        let name = if is_drive {
+            comp[..1].to_owned()
+        } else {
+            comp.replace(':', "_")
+        };
+        if name.is_empty() {
+            continue;
+        }
+        parts.push(name);
+
+        // The drive letter / UNC server+share are the root.
+        if (unc || is_drive) && root_len < root_target && parts.len() == root_len + 1 {
+            root_len += 1;
+        }
+    }
+
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+/// Make `name` unique within the archive (case-insensitively, as Windows
+/// extracts it): the second `a/b.exe` becomes `a/b~2.exe`, and so on.
+fn unique_entry_name(name: &str, used: &mut HashSet<String>) -> String {
+    if used.insert(name.to_ascii_lowercase()) {
+        return name.to_owned();
+    }
+    let (dir, file) = match name.rfind('/') {
+        Some(i) => (&name[..=i], &name[i + 1..]),
+        None => ("", name),
+    };
+    let (stem, ext) = match file.rfind('.') {
+        Some(i) if i > 0 => (&file[..i], &file[i..]),
+        _ => (file, ""),
+    };
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{dir}{stem}~{n}{ext}");
+        if used.insert(candidate.to_ascii_lowercase()) {
+            return candidate;
+        }
+        n += 1;
+    }
 }
 
 // ── YARA-X JSON parser ────────────────────────────────────────────────────────
@@ -680,7 +848,95 @@ mod tests {
         // Smoke-test: must not panic, and the result must have no duplicates.
         // (On a real system this may return entries; on CI it returns an empty vec.)
         let targets = collect_persistence_targets();
-        let deduped: HashSet<_> = targets.iter().collect();
+        let deduped: HashSet<_> = targets.iter().map(|t| &t.path).collect();
         assert_eq!(targets.len(), deduped.len());
+    }
+
+    #[test]
+    fn zip_entry_name_expected_examples() {
+        // `..` cancels the previous component and never climbs above the
+        // drive root: Windows opens C:\Users\Public\evil.exe for this path.
+        assert_eq!(
+            zip_entry_name(r"C:\Windows\..\..\..\Users\Public\evil.exe").as_deref(),
+            Some("C/Users/Public/evil.exe")
+        );
+        assert_eq!(
+            zip_entry_name(r"\\server\share\x.exe").as_deref(),
+            Some("server/share/x.exe")
+        );
+        assert_eq!(zip_entry_name(r"\\?\C:\x.exe").as_deref(), Some("C/x.exe"));
+        assert_eq!(zip_entry_name("/etc/passwd").as_deref(), Some("etc/passwd"));
+    }
+
+    #[test]
+    fn zip_entry_name_never_contains_dot_segments_root_or_colon() {
+        for p in [
+            r"C:\Windows\..\..\..\Users\Public\evil.exe",
+            r"C:\a\.\b\..\..\..\c.exe",
+            r"..\..\x.exe",
+            r"\\server\share\..\..\..\x.exe",
+            r"\\?\UNC\server\share\..\x.exe",
+            r"\\.\C:\x\..\y.exe",
+            "C:/Windows/../../x.exe",
+            r"\/server\share/./x.exe",
+            r"C:\dir\file.exe:stream",
+            r"C:\Windows\system32\foo.exe",
+        ] {
+            let name = zip_entry_name(p).unwrap();
+            assert!(!name.starts_with('/'), "{p} -> {name}");
+            assert!(!name.contains(':'), "{p} -> {name}");
+            assert!(!name.contains('\\'), "{p} -> {name}");
+            assert!(
+                name.split('/')
+                    .all(|c| !c.is_empty() && c != "." && c != ".."),
+                "{p} -> {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn zip_entry_name_keeps_unc_root_and_drops_colons() {
+        assert_eq!(
+            zip_entry_name(r"\\server\share\..\..\..\x.exe").as_deref(),
+            Some("server/share/x.exe")
+        );
+        assert_eq!(
+            zip_entry_name(r"\\?\UNC\server\share\a\..\x.exe").as_deref(),
+            Some("server/share/x.exe")
+        );
+        assert_eq!(
+            zip_entry_name(r"C:\Windows\system32\foo.exe").as_deref(),
+            Some("C/Windows/system32/foo.exe")
+        );
+        assert_eq!(
+            zip_entry_name(r"C:\dir\file.exe:stream").as_deref(),
+            Some("C/dir/file.exe_stream")
+        );
+        assert_eq!(zip_entry_name(r"..\..\x.exe").as_deref(), Some("x.exe"));
+    }
+
+    #[test]
+    fn zip_entry_name_empty_results_are_none() {
+        for p in ["", r"\", "/", r"\\?\", r"..\..", ".", r"\\.\"] {
+            assert_eq!(zip_entry_name(p), None, "{p:?}");
+        }
+    }
+
+    #[test]
+    fn unique_entry_name_numbers_duplicates() {
+        let mut used = HashSet::new();
+        assert_eq!(unique_entry_name("C/a/evil.exe", &mut used), "C/a/evil.exe");
+        assert_eq!(
+            unique_entry_name("C/a/evil.exe", &mut used),
+            "C/a/evil~2.exe"
+        );
+        assert_eq!(
+            unique_entry_name("c/A/EVIL.exe", &mut used),
+            "c/A/EVIL~3.exe"
+        );
+        assert_eq!(unique_entry_name("noext", &mut used), "noext");
+        assert_eq!(unique_entry_name("noext", &mut used), "noext~2");
+        assert_eq!(unique_entry_name(".hidden", &mut used), ".hidden");
+        assert_eq!(unique_entry_name(".hidden", &mut used), ".hidden~2");
     }
 }

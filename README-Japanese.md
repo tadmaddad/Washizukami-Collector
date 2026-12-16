@@ -324,15 +324,25 @@ washi.exe --category Paging
 ```
 [2026-03-21T10:30:00+0900] [OK   ] [NTFS        ] C:\Windows\System32\config\SAM -> HOSTNAME_ALL_20260418120000\Registry\C\Windows\System32\config\SAM (262144 bytes, SHA256: abcd1234...)
 [2026-03-21T10:30:01+0900] [SKIP ] [-           ] C:\path\missing — file not found
+[2026-03-21T10:30:01+0900] [SKIP ] [network     ] \\fileserver\share\app.log — unverified: network path (UNC), not opened (source: artifact 'App Log' [Custom])
 [2026-03-21T10:30:02+0900] [FAIL ] [-           ] C:\path\locked — <error>
 [2026-03-21T10:30:03+0900] [TOOL ] [winpmem_x64 ] Starting: tools\winpmem_x64.exe -> HOSTNAME_ALL_20260418120000\memory.dmp
 [2026-03-21T10:30:10+0900] [INFO ] [-           ] Complete — OK: 141  Skipped: 1  Failed: 0
 
 # washi.exe scan 実行時
-[2026-03-23T11:00:00+0900] [SCAN ] [yr          ] Starting scan — engine: ./tools/yr.exe  rules: malware.yar  targets: 59
+[2026-03-23T11:00:00+0900] [SCAN ] [yr          ] Starting scan — engine: ./tools/yr.exe  rules: malware.yar  targets: 59  network paths not opened: 0
 [2026-03-23T11:00:02+0900] [MATCH] [yara        ] C:\Windows\System32\notepad.exe — test_notepad
+[2026-03-23T11:00:02+0900] [SCAN ] [zip         ] C:\Windows\System32\notepad.exe -> infected.zip:C/Windows/System32/notepad.exe
 [2026-03-23T11:00:02+0900] [SCAN ] [-           ] Complete — matched: 1  archive: scan_out\infected.zip
 ```
+
+### ネットワークパス
+
+washi はネットワーク上の入力パスを開きません。対象は UNC パス（`\\server\share\...`）と、ネットワーク共有に割り当てられたドライブ文字です。収集対象（`config.yaml` に書いたパスや、ネットワーク上を指す環境変数を含む）、`--dry-run`、`%AllNtfsDrives%` のドライブ列挙、YARA スキャン対象のすべてに適用されます。該当するパスはスキップし、`collection.log` に未確認として記録します（`[SKIP ] [network     ] ... not opened`）。サマリーにはスキップのうちネットワークパスだった件数が表示されます。
+
+出力先（`-o` / `scan --output`）はネットワーク共有でも構いません。許可したうえで警告として記録します。
+
+`infected.zip` のエントリ名は、ファイルパスから `.` / `..`、ルート、ドライブのコロンを除いて作ります（`C:\Windows\x.exe` → `C/Windows/x.exe`）。同名になった場合は `~2` などを付けて区別します。ファイルとエントリ名の対応はすべて `collection.log` に記録されます。
 
 ---
 
