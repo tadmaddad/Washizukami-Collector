@@ -178,15 +178,25 @@ washi.exe scan --rules C:\rules\malware.yar --output C:\scan_out
 ```
 [2026-03-21T10:30:00+0900] [OK   ] [NTFS        ] C:\Windows\System32\config\SAM -> HOSTNAME_ALL_20260418120000\Registry\C\Windows\System32\config\SAM (262144 bytes, SHA256: abcd1234...)
 [2026-03-21T10:30:01+0900] [SKIP ] [-           ] C:\path\missing — file not found
+[2026-03-21T10:30:01+0900] [SKIP ] [network     ] \\fileserver\share\app.log — unverified: network path (UNC), not opened (source: artifact 'App Log' [Custom])
 [2026-03-21T10:30:02+0900] [FAIL ] [-           ] C:\path\locked — <error>
 [2026-03-21T10:30:03+0900] [TOOL ] [winpmem_x64 ] Starting: tools\winpmem_x64.exe -> HOSTNAME_ALL_20260418120000\memory.dmp
 [2026-03-21T10:30:10+0900] [INFO ] [-           ] Complete — OK: 141  Skipped: 1  Failed: 0
 
 # When running washi.exe scan
-[2026-03-23T11:00:00+0900] [SCAN ] [yr          ] Starting scan — engine: ./tools/yr.exe  rules: malware.yar  targets: 59
+[2026-03-23T11:00:00+0900] [SCAN ] [yr          ] Starting scan — engine: ./tools/yr.exe  rules: malware.yar  targets: 59  network paths not opened: 0
 [2026-03-23T11:00:02+0900] [MATCH] [yara        ] C:\Windows\System32\notepad.exe — test_notepad
+[2026-03-23T11:00:02+0900] [SCAN ] [zip         ] C:\Windows\System32\notepad.exe -> infected.zip:C/Windows/System32/notepad.exe
 [2026-03-23T11:00:02+0900] [SCAN ] [-           ] Complete — matched: 1  archive: scan_out\infected.zip
 ```
+
+### Network Paths
+
+washi never opens an input path that is on the network: a UNC path (`\\server\share\...`) or a drive letter mapped to a network share. This applies to collection targets (including paths written in `config.yaml` and environment variables that expand to a network location), `--dry-run`, `%AllNtfsDrives%` drive discovery and YARA scan targets. Such a path is skipped and recorded in `collection.log` as unverified (`[SKIP ] [network     ] ... not opened`), and the summary shows how many of the skips were network paths.
+
+The output directory (`-o` / `scan --output`) may be a network share: it is allowed and recorded as a warning.
+
+Entry names in `infected.zip` are built from each file's path without `.` / `..`, root or drive colon (`C:\Windows\x.exe` → `C/Windows/x.exe`); a duplicate name gets a `~2` suffix. Every file → entry mapping is recorded in `collection.log`.
 
 ---
 
