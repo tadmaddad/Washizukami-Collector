@@ -7,6 +7,7 @@
 //! [2026-03-21T10:30:01+09:00] [SKIP ] [-           ] C:\path\missing — file not found
 //! [2026-03-21T10:30:02+09:00] [FAIL ] [File        ] C:\path\locked — <error>
 //! [2026-03-21T10:30:03+09:00] [WARN ] [-           ] path resolution failed for 'X': ...
+//! [2026-03-21T10:30:04+09:00] [SKIP ] [network     ] \\server\share\x — unverified: network path (UNC), not opened (source: X)
 //! ```
 
 use anyhow::{Context, Result};
@@ -94,6 +95,22 @@ impl AuditLogger {
         self.write_line(&line);
     }
 
+    /// Log an input path that was not opened because it is on the network.
+    /// Recorded as unverified: nothing is known about its contents.
+    /// `origin` says where the path came from (artifact name, registry key,
+    /// task file, ...).
+    pub fn log_unverified(&mut self, origin: &str, path: &str, reason: &str) {
+        let line = format!(
+            "{} [SKIP ] [{:<12}] {} — unverified: {}, not opened (source: {})",
+            timestamp(),
+            "network",
+            path,
+            reason,
+            origin,
+        );
+        self.write_line(&line);
+    }
+
     /// Log a warning not tied to a specific CollectionResult (e.g. path
     /// resolution errors).
     pub fn log_warn(&mut self, msg: &str) {
@@ -108,27 +125,45 @@ impl AuditLogger {
     }
 
     /// Log the final summary line.
-    pub fn log_summary(&mut self, n_ok: usize, n_skip: usize, n_fail: usize) {
+    ///
+    /// `n_network` (network paths not opened) is part of `n_skip`; it is
+    /// appended only when non-zero so the usual line is unchanged.
+    pub fn log_summary(&mut self, n_ok: usize, n_skip: usize, n_fail: usize, n_network: usize) {
+        let network_note = if n_network > 0 {
+            format!("  (of skipped, network paths not opened: {n_network})")
+        } else {
+            String::new()
+        };
         let line = format!(
-            "{} [INFO ] [{:<12}] Complete — OK: {}  Skipped: {}  Failed: {}",
+            "{} [INFO ] [{:<12}] Complete — OK: {}  Skipped: {}  Failed: {}{}",
             timestamp(),
             "-",
             n_ok,
             n_skip,
             n_fail,
+            network_note,
         );
         self.write_line(&line);
     }
 
     /// Log the start of a YARA scan.
-    pub fn log_scan_start(&mut self, yara_path: &Path, rules: &Path, target_count: usize) {
+    ///
+    /// `network_skipped` targets were not passed to the engine (network paths).
+    pub fn log_scan_start(
+        &mut self,
+        yara_path: &Path,
+        rules: &Path,
+        target_count: usize,
+        network_skipped: usize,
+    ) {
         let line = format!(
-            "{} [SCAN ] [{:<12}] Starting scan — engine: {}  rules: {}  targets: {}",
+            "{} [SCAN ] [{:<12}] Starting scan — engine: {}  rules: {}  targets: {}  network paths not opened: {}",
             timestamp(),
             tool_name(yara_path),
             yara_path.display(),
             rules.display(),
             target_count,
+            network_skipped,
         );
         self.write_line(&line);
     }
@@ -141,6 +176,18 @@ impl AuditLogger {
             "yara",
             path.display(),
             rules.join(", "),
+        );
+        self.write_line(&line);
+    }
+
+    /// Log the mapping from a matched file to its entry in `infected.zip`.
+    pub fn log_scan_archive_entry(&mut self, path: &Path, entry: &str) {
+        let line = format!(
+            "{} [SCAN ] [{:<12}] {} -> infected.zip:{}",
+            timestamp(),
+            "zip",
+            path.display(),
+            entry,
         );
         self.write_line(&line);
     }

@@ -12,6 +12,7 @@ use std::io::{BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf, Prefix};
 
 use crate::config::{ArtifactDefinition, CollectionMethod};
+use crate::netpath;
 use crate::ntfs_reader::NtfsReader;
 use crate::vss;
 
@@ -27,6 +28,9 @@ pub enum CollectionStatus {
     Skipped(String),
     /// Collection failed even after any applicable fallback.
     Failed(String),
+    /// The source is a network path and was not opened (see
+    /// [`crate::netpath`]); recorded as unverified. Holds the reason.
+    Unverified(String),
 }
 
 /// Metadata produced by a single artifact collection attempt.
@@ -216,6 +220,9 @@ impl RawCollector {
 ///   access/sharing error, automatically retries with [`RawCollector`] and
 ///   sets [`CollectionResult::fell_back`] to `true`.
 ///
+/// A network source path is never opened, whatever the method: the result is
+/// [`CollectionStatus::Unverified`] with no destination.
+///
 /// This function **never panics**.  All errors are surfaced through
 /// [`CollectionResult::status`].
 pub fn collect_artifact(
@@ -224,6 +231,18 @@ pub fn collect_artifact(
     output_base: &Path,
     raw_collector: &mut RawCollector,
 ) -> CollectionResult {
+    if let Some(reason) = netpath::check(&source_path.to_string_lossy()) {
+        return CollectionResult {
+            source_path: source_path.to_owned(),
+            dest_path: PathBuf::new(),
+            bytes_copied: 0,
+            sha256: String::new(),
+            method_used: def.method.clone(),
+            fell_back: false,
+            status: CollectionStatus::Unverified(reason.to_owned()),
+        };
+    }
+
     let dest = build_dest(
         output_base,
         &def.category,
@@ -597,5 +616,27 @@ mod tests {
     #[test]
     fn hex_string_correctness() {
         assert_eq!(hex_string(&[0x0a, 0xff, 0x00]), "0aff00");
+    }
+
+    #[test]
+    fn network_source_is_unverified_and_not_opened() {
+        let def = ArtifactDefinition {
+            name: "Net".into(),
+            category: "Custom".into(),
+            target_path: String::new(),
+            method: CollectionMethod::NTFS,
+            stream: None,
+        };
+        let mut raw = RawCollector::new();
+        for src in [r"\\server\share\a.log", r"\\?\UNC\server\share\a.log"] {
+            let r = collect_artifact(&def, Path::new(src), Path::new("out"), &mut raw);
+            assert_eq!(
+                r.status,
+                CollectionStatus::Unverified(netpath::REASON_UNC.to_owned()),
+                "{src}"
+            );
+            assert_eq!(r.dest_path, PathBuf::new());
+            assert!(raw.readers.is_empty());
+        }
     }
 }
