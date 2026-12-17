@@ -115,6 +115,8 @@ Options:
                                    NTFS アーティファクトが %AllNtfsDrives% を使用していても
                                    --volume 指定時は指定ドライブのみを収集。
   -v, --verbose                    カテゴリ単位の集計ではなく収集ファイルを1件ずつ表示
+      --allow-same-volume-output   出力先が収集対象と同じボリュームでも書き込む
+                                   （既定では書き込み前に停止）
   -h, --help
   -V, --version
 ```
@@ -128,6 +130,7 @@ Options:
       --yara-path <PATH>           YARA-X エンジン（yr.exe）のパス [デフォルト: ./tools/yr.exe]
       --rules <FILE>               YARA ルールファイルのパス（必須）
       --output <DIR>               スキャン結果の出力先（必須）
+      --allow-same-volume-output   出力先がスキャン対象と同じボリュームでも書き込む
   -h, --help
 ```
 
@@ -167,7 +170,7 @@ YARA ルールにマッチしたファイルは、出力先の `infected.zip` �
 ⚠  C:\Users\Public\malware.exe  —  Detect_Mimikatz
 ────────────────────────────────────────────────────
 ⚠  Scan complete  ·  1 of 48 target(s) matched
-   Archive  C:\scan_out\infected.zip
+   Archive  E:\scan_out\infected.zip
 ```
 
 ### 確認プロンプト
@@ -217,7 +220,7 @@ washi.exe --volume D --output E:\evidence\case001
 washi.exe --vss --dry-run
 
 # YARA スキャン（永続化パスをスキャンし、検知ファイルを infected.zip に収集）
-washi.exe scan --rules C:\rules\malware.yar --output C:\scan_out
+washi.exe scan --rules C:\rules\malware.yar --output E:\scan_out
 ```
 
 ---
@@ -343,6 +346,12 @@ washi はネットワーク上の入力パスを開きません。対象は UNC 
 出力先（`-o` / `scan --output`）はネットワーク共有でも構いません。許可したうえで警告として記録します。
 
 `infected.zip` のエントリ名は、ファイルパスから `.` / `..`、ルート、ドライブのコロンを除いて作ります（`C:\Windows\x.exe` → `C/Windows/x.exe`）。同名になった場合は `~2` などを付けて区別します。ファイルとエントリ名の対応はすべて `collection.log` に記録されます。
+
+### 出力先の安全性
+
+出力フォルダ名・カテゴリ名・ファイル名に Windows で使えない文字（`\ / : * ? " < > |` など）、予約名（`CON`、`NUL`、`COM1` など）、末尾のドットや空白が含まれる場合は、変換して（例: `:` → `_`、`CON` → `_CON`）収集を続けます。通常の名前は変わりません。変換は `collection.log` に記録されます（`COMPUTERNAME` とカテゴリ名は `[WARN ]` 行、各ファイルは通常の `[OK   ]` 行の `収集元 -> 出力先`）。
+
+出力先が収集対象と同じボリュームにある場合（例: `C:` を収集しながら `-o C:\Evidence`）、washi は何も書き込まずに停止します。外付けディスクなど別のボリュームを出力先にしてください。NTFS アーティファクトが使う `%AllNtfsDrives%` はすべての NTFS ドライブを対象にするため、NTFS でフォーマットした外付けディスクも収集対象のボリュームになります。exFAT のディスクを使うか、`--volume` や `--category` で対象を絞るか、`--allow-same-volume-output` を付けてください。`--allow-same-volume-output` を付けると続行し、同一ボリュームへの出力であることを `collection.log` に警告として記録します。`--dry-run` では警告の表示のみです。ネットワーク共有の出力先はこの確認の対象外です。
 
 ---
 
