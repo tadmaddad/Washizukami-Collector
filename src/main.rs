@@ -6,8 +6,10 @@ mod netpath;
 mod ntfs_reader;
 mod path_resolver;
 mod privileges;
+mod safename;
 mod scan;
 mod ui;
+mod volume;
 mod vss;
 
 use anyhow::{Context, Result};
@@ -17,7 +19,7 @@ use collector::{CollectionStatus, RawCollector, collect_artifact};
 use config::CollectionFilter;
 use netpath::BlockedPath;
 use ntfs_reader::NtfsReader;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -80,6 +82,12 @@ struct Cli {
     /// Show every collected file instead of one summary line per category.
     #[arg(short, long)]
     verbose: bool,
+
+    /// Write the output even when the output directory is on a volume that
+    /// is being collected (or scanned). Without it, washi stops before
+    /// writing anything. The run is recorded as same-volume in the log.
+    #[arg(long, global = true)]
+    allow_same_volume_output: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -118,7 +126,9 @@ fn main() {
 
     if let Err(ref e) = run(no_args) {
         eprintln!("\nError: {e:#}");
-        if no_args {
+        // The elevation hint does not apply when washi refused to write
+        // onto a volume it collects.
+        if no_args && e.downcast_ref::<volume::Refused>().is_none() {
             eprintln!("\n  Right-click washi.exe and select \"Run as administrator\".");
         }
 
@@ -151,6 +161,7 @@ fn run(no_args: bool) -> Result<()> {
             mem: false,
             vss: false,
             verbose: false,
+            allow_same_volume_output: false,
         }
     } else {
         Cli::parse()
@@ -167,15 +178,18 @@ fn run(no_args: bool) -> Result<()> {
             yara_path,
             rules,
             output,
-        });
+            allow_same_volume_output: cli.allow_same_volume_output,
+        })?;
         return Ok(());
     }
 
     // ── Pre-flight checks ────────────────────────────────────────────────────
     privileges::require_elevation()?;
 
-    // Hostname → top-level output subdirectory.
-    let hostname = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "unknown".to_owned());
+    // Hostname → top-level output subdirectory. COMPUTERNAME is converted to
+    // a single safe folder-name element; a conversion is shown and logged.
+    let raw_hostname = std::env::var("COMPUTERNAME").ok();
+    let (hostname, hostname_note) = safename::host_folder_name(raw_hostname.as_deref());
 
     // Resolve paths relative to the executable so the tool works correctly
     // regardless of the current working directory.
@@ -218,7 +232,7 @@ fn run(no_args: bool) -> Result<()> {
     let uses_all_ntfs_token = definitions
         .iter()
         .any(|def| def.target_path.contains(ALL_NTFS_DRIVES_TOKEN));
-    let drive_discovery = if uses_all_ntfs_token && cli.volume.is_none() {
+    let mut drive_discovery = if uses_all_ntfs_token && cli.volume.is_none() {
         Some(discover_ntfs_drives())
     } else {
         None
@@ -232,10 +246,31 @@ fn run(no_args: bool) -> Result<()> {
     let timestamp = Local::now().format("%Y%m%d%H%M%S");
     let default_folder = format!("{hostname}_{source_label}_{timestamp}");
 
-    let output_base = cli
-        .output
-        .clone()
-        .unwrap_or_else(|| exe_dir.join(&default_folder));
+    let output_base = match cli.output.clone() {
+        Some(dir) => dir,
+        None => {
+            let dir = exe_dir.join(&default_folder);
+            // default_folder is one plain element: it must stay below exe_dir.
+            if !safename::is_within(&exe_dir, &dir) || dir.parent() != Some(exe_dir.as_path()) {
+                anyhow::bail!(
+                    "default output folder '{}' is not inside '{}'; nothing was written",
+                    dir.display(),
+                    exe_dir.display()
+                );
+            }
+            dir
+        }
+    };
+
+    // Category names that had to be converted for use as folder names.
+    let category_notes: Vec<String> = {
+        let mut seen = HashSet::new();
+        definitions
+            .iter()
+            .filter(|d| seen.insert(d.category.clone()))
+            .filter_map(|d| safename::category_note(&d.category))
+            .collect()
+    };
 
     // ── Header ───────────────────────────────────────────────────────────────
     ui::print_header(
@@ -260,6 +295,61 @@ fn run(no_args: bool) -> Result<()> {
     if let Some(msg) = &output_network_warning {
         ui::print_warn(msg);
     }
+    for note in hostname_note.iter().chain(category_notes.iter()) {
+        ui::print_warn(note);
+    }
+
+    // ── %AllNtfsDrives%: leave out the output volume ────────────────────────
+    // Drives found automatically never include the output volume (unless
+    // --allow-same-volume-output asks to collect it too). Explicit targets
+    // are not touched: an output on one of them is refused below.
+    let excluded_drives = match drive_discovery.as_mut() {
+        Some(discovery) => {
+            let (kept, excluded) = volume::exclude_output_volume(
+                &discovery.ntfs,
+                &volume::output_volume(&output_base),
+                cli.allow_same_volume_output,
+            );
+            discovery.ntfs = kept;
+            excluded
+        }
+        None => Vec::new(),
+    };
+    let exclusion_note = volume::exclusion_note(&excluded_drives, cli.dry_run);
+
+    // ── Same-volume guard: before the output directory is created ────────────
+    // A real run writes evidence (and --mem / --zip output) under output_base;
+    // a dry run writes nothing and only warns. The drives kept above are part
+    // of the targets.
+    let target_volumes =
+        collection_target_volumes(&definitions, cli.volume, drive_discovery.as_ref());
+    let guard = |dir: &Path| {
+        volume::guard_output(
+            dir,
+            &target_volumes,
+            cli.allow_same_volume_output,
+            !cli.dry_run,
+        )
+    };
+    let mut action = guard(&output_base);
+    // --zip writes <output_base>.zip beside the folder, i.e. into its parent,
+    // which may be elsewhere if the folder itself is a link.
+    if cli.zip
+        && let Some(parent) = output_base.parent().filter(|p| !p.as_os_str().is_empty())
+    {
+        action = volume::stricter(action, guard(parent));
+    }
+    let same_volume_warning = match action {
+        volume::Action::Proceed => None,
+        volume::Action::Warn(msg) => {
+            ui::print_warn(&msg);
+            Some(msg)
+        }
+        volume::Action::Refuse(msg) => return Err(volume::Refused(msg).into()),
+    };
+    if let Some(note) = &exclusion_note {
+        ui::print_warn(note);
+    }
 
     // ── Dry-run path: resolve and print, then exit ───────────────────────────
     if cli.dry_run {
@@ -279,6 +369,15 @@ fn run(no_args: bool) -> Result<()> {
     let mut audit = logger::AuditLogger::new(&output_base)?;
     if let Some(msg) = &output_network_warning {
         audit.log_warn(msg);
+    }
+    if let Some(msg) = &same_volume_warning {
+        audit.log_warn(msg);
+    }
+    if let Some(note) = &exclusion_note {
+        audit.log_warn(note);
+    }
+    for note in hostname_note.iter().chain(category_notes.iter()) {
+        audit.log_warn(note);
     }
 
     report_drive_discovery(drive_discovery.as_ref(), true, Some(&mut audit));
@@ -666,6 +765,34 @@ fn resolve_source_paths_with_patterns(
         expanded: expanded_target_path,
         blocked,
     })
+}
+
+/// Drive letters of the local volumes this run reads: every target path after
+/// `--volume`, `%AllNtfsDrives%` and environment-variable expansion. Network
+/// targets are left out (they are never opened); a path without a drive
+/// letter counts for the drive it resolves to.
+fn collection_target_volumes(
+    definitions: &[config::ArtifactDefinition],
+    volume: Option<char>,
+    drive_discovery: Option<&NtfsDriveDiscovery>,
+) -> BTreeSet<char> {
+    let mut paths: Vec<String> = Vec::new();
+    for def in definitions {
+        for target_path in expand_target_paths(&def.target_path, volume, drive_discovery) {
+            let expanded = path_resolver::expand_env_vars(&target_path);
+            if netpath::check(&expanded).is_some() {
+                continue;
+            }
+            if netpath::drive_letter(&expanded).is_none()
+                && let Ok(abs) = std::path::absolute(&expanded)
+            {
+                paths.push(abs.to_string_lossy().into_owned());
+            } else {
+                paths.push(expanded);
+            }
+        }
+    }
+    volume::target_volumes(paths.iter().map(String::as_str))
 }
 
 /// Where a collection path came from, for `collection.log`.

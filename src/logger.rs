@@ -8,6 +8,7 @@
 //! [2026-03-21T10:30:02+09:00] [FAIL ] [File        ] C:\path\locked — <error>
 //! [2026-03-21T10:30:03+09:00] [WARN ] [-           ] path resolution failed for 'X': ...
 //! [2026-03-21T10:30:04+09:00] [SKIP ] [network     ] \\server\share\x — unverified: network path (UNC), not opened (source: X)
+//! [2026-03-21T10:30:05+09:00] [SKIP ] [link        ] C:\Windows\System32\Tasks\x — unverified: symbolic link or reparse point, not followed (source: X)
 //! ```
 
 use anyhow::{Context, Result};
@@ -106,6 +107,20 @@ impl AuditLogger {
             "network",
             path,
             reason,
+            origin,
+        );
+        self.write_line(&line);
+    }
+
+    /// Log a symbolic link / reparse point that was not followed, so nothing
+    /// behind it was read. Recorded as unverified, like a network path.
+    /// `origin` says where the link was found.
+    pub fn log_link_not_followed(&mut self, origin: &str, path: &str) {
+        let line = format!(
+            "{} [SKIP ] [{:<12}] {} — unverified: symbolic link or reparse point, not followed (source: {})",
+            timestamp(),
+            "link",
+            path,
             origin,
         );
         self.write_line(&line);

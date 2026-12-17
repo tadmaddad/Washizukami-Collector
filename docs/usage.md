@@ -27,6 +27,8 @@ Options:
                                    When NTFS artifacts use %AllNtfsDrives%, --volume takes precedence
                                    and forces collection from only the specified drive.
   -v, --verbose                    Show every collected file instead of one summary line per category
+      --allow-same-volume-output   Write the output even when the output directory is on a volume
+                                   that is being collected (stops before writing by default)
   -h, --help
   -V, --version
 ```
@@ -40,6 +42,7 @@ Options:
       --yara-path <PATH>           Path to YARA-X engine (yr.exe) [Default: ./tools/yr.exe]
       --rules <FILE>               Path to YARA rules file (required)
       --output <DIR>               Output directory for scan results (required)
+      --allow-same-volume-output   Write the results even when the output directory is on a volume the scan reads
   -h, --help
 ```
 
@@ -79,7 +82,7 @@ Files that triggered a YARA rule are copied into `infected.zip` in the output di
 ⚠  C:\Users\Public\malware.exe  —  Detect_Mimikatz
 ────────────────────────────────────────────────────
 ⚠  Scan complete  ·  1 of 48 target(s) matched
-   Archive  C:\scan_out\infected.zip
+   Archive  E:\scan_out\infected.zip
 ```
 
 ## Confirmation Prompt
@@ -129,7 +132,7 @@ washi.exe --volume D --output E:\evidence\case001
 washi.exe --vss --dry-run
 
 # YARA scan (scan persistence paths and collect detected files into infected.zip)
-washi.exe scan --rules C:\rules\malware.yar --output C:\scan_out
+washi.exe scan --rules C:\rules\malware.yar --output E:\scan_out
 ```
 
 ---
@@ -197,6 +200,12 @@ washi never opens an input path that is on the network: a UNC path (`\\server\sh
 The output directory (`-o` / `scan --output`) may be a network share: it is allowed and recorded as a warning.
 
 Entry names in `infected.zip` are built from each file's path without `.` / `..`, root or drive colon (`C:\Windows\x.exe` → `C/Windows/x.exe`); a duplicate name gets a `~2` suffix. Every file → entry mapping is recorded in `collection.log`.
+
+### Output Folder Safety
+
+Output folder, category and file names that contain characters Windows does not allow in a name (such as `\ / : * ? " < > |`), reserved device names (`CON`, `NUL`, `COM1`, ...) or trailing dots and spaces are converted (for example `:` → `_`, `CON` → `_CON`) and collection continues. Ordinary names are not changed. The conversion is recorded in `collection.log`: a `[WARN ]` line for a converted `COMPUTERNAME` or category name, and the usual `[OK   ]` line (`source -> destination`) for each file.
+
+Write the output to an external disk or another volume. The volume of the output directory is automatically left out of `%AllNtfsDrives%` (used by the NTFS artifacts), so an NTFS-formatted external disk is not collected; this is shown on screen and recorded in `collection.log` (`Output volume E: excluded from %AllNtfsDrives% collection targets`). When a target you name explicitly (`--volume` or a concrete `target_path` in `config.yaml`) is on the same volume as the output directory (for example `-o C:\Evidence` while collecting `C:`), washi stops before writing anything. `--allow-same-volume-output` allows it explicitly: the output volume is then collected as well (also through `%AllNtfsDrives%`) and the same-volume output is recorded as a warning in `collection.log`. `--dry-run` only shows these messages. An output directory on a network share is not affected by this check.
 
 ---
 

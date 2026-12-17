@@ -108,11 +108,20 @@ pub fn drive_letter(path: &str) -> Option<char> {
 
 /// Is drive `letter` mapped to a network location?
 ///
-/// Reads the drive letter's DOS device link with `QueryDosDeviceW`, which is a
-/// local object-manager lookup: it never contacts the remote server. A target
-/// inside a network redirector (or `\??\UNC\...`) counts as network.
-#[cfg(windows)]
+/// Reads the drive letter's DOS device link with [`dos_device_target`], which
+/// is a local object-manager lookup: it never contacts the remote server. A
+/// target inside a network redirector (or `\??\UNC\...`) counts as network.
 fn drive_is_network(letter: char) -> bool {
+    dos_device_target(letter).is_some_and(|target| is_network_path(&target))
+}
+
+/// Current target of the DOS device name `X:` (e.g. `\Device\HarddiskVolume3`,
+/// `\??\C:\dir` for a `subst` drive, a redirector path for a network drive).
+///
+/// Uses `QueryDosDeviceW`, a local object-manager lookup that never contacts
+/// a remote server. `None` when the letter is not defined (or off Windows).
+#[cfg(windows)]
+pub fn dos_device_target(letter: char) -> Option<String> {
     use windows::Win32::Storage::FileSystem::QueryDosDeviceW;
     use windows::core::PCWSTR;
 
@@ -123,18 +132,17 @@ fn drive_is_network(letter: char) -> bool {
     let mut buf = vec![0u16; 1024];
     let n = unsafe { QueryDosDeviceW(PCWSTR(name.as_ptr()), Some(&mut buf)) } as usize;
     if n == 0 {
-        return false;
+        return None;
     }
     // The buffer holds one or more NUL-terminated strings; the first one is
     // the current target.
     let end = buf[..n].iter().position(|&c| c == 0).unwrap_or(n);
-    let target = String::from_utf16_lossy(&buf[..end]);
-    is_network_path(&target)
+    Some(String::from_utf16_lossy(&buf[..end]))
 }
 
 #[cfg(not(windows))]
-fn drive_is_network(_letter: char) -> bool {
-    false
+pub fn dos_device_target(_letter: char) -> Option<String> {
+    None
 }
 
 #[cfg(test)]
