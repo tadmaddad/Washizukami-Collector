@@ -2,7 +2,13 @@ use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use anyhow::Result;
+
 use crate::netpath;
+use crate::volume;
+
+/// Task Scheduler's task folder (read by `scan`).
+const TASKS_DIR: &str = r"C:\Windows\System32\Tasks";
 
 // ── Public types ──────────────────────────────────────────────────────────────
 
@@ -11,6 +17,9 @@ pub struct ScanArgs {
     pub yara_path: PathBuf,
     pub rules: PathBuf,
     pub output: PathBuf,
+    /// `--allow-same-volume-output`: write the scan output even when it is on
+    /// a volume the scan reads.
+    pub allow_same_volume_output: bool,
 }
 
 /// A scan target and where it was found.
@@ -19,6 +28,16 @@ pub struct PersistenceTarget {
     pub path: PathBuf,
     /// e.g. `HKLM Run key`, `Task C:\Windows\System32\Tasks\Foo`.
     pub origin: String,
+}
+
+/// What [`collect_persistence_targets`] found.
+#[derive(Debug, Default)]
+pub struct PersistenceScan {
+    /// Paths to scan, with their origin.
+    pub targets: Vec<PersistenceTarget>,
+    /// Symbolic links / reparse points met while walking the task folder.
+    /// They were not followed and nothing behind them was read.
+    pub links: Vec<PersistenceTarget>,
 }
 
 /// A single file that matched one or more YARA rules.
@@ -32,22 +51,26 @@ pub struct ScanMatch {
 // ── Entry point ───────────────────────────────────────────────────────────────
 
 /// Entry point for `washi.exe scan`.
-pub fn run_scan(args: ScanArgs) {
+///
+/// Returns an error only when the scan refuses to write its output (the
+/// output directory is on a volume the scan reads); every other problem is
+/// reported on screen as before.
+pub fn run_scan(args: ScanArgs) -> Result<()> {
     crate::ui::print_scan_header(&args.yara_path, &args.rules, &args.output);
 
     // ── Confirmation prompt ───────────────────────────────────────────────────
     if !crate::ui::confirm("Start YARA scan? [y/N]:") {
         crate::ui::print_info("Aborted.");
-        return;
+        return Ok(());
     }
     println!();
 
     // ── Collect targets ───────────────────────────────────────────────────────
     crate::ui::print_info("Collecting persistence targets…");
-    let targets = collect_persistence_targets();
-    if targets.is_empty() {
+    let PersistenceScan { targets, links } = collect_persistence_targets();
+    if targets.is_empty() && links.is_empty() {
         crate::ui::print_info("No persistence targets found.");
-        return;
+        return Ok(());
     }
 
     // Network paths are never opened — not by yr.exe, not by washi. They are
@@ -64,18 +87,43 @@ pub fn run_scan(args: ScanArgs) {
         }
     }
 
+    // ── Same-volume guard (before anything is written) ────────────────────────
+    // The scan reads the task folder and every scannable target.
+    let target_volumes = volume::target_volumes(
+        scannable
+            .iter()
+            .map(|p| p.to_str().unwrap_or(""))
+            .chain(std::iter::once(TASKS_DIR)),
+    );
+    let same_volume_warning = match volume::guard_output(
+        &args.output,
+        &target_volumes,
+        args.allow_same_volume_output,
+        true,
+    ) {
+        volume::Action::Proceed => None,
+        volume::Action::Warn(msg) => {
+            crate::ui::print_warn(&msg);
+            Some(msg)
+        }
+        volume::Action::Refuse(msg) => return Err(volume::Refused(msg).into()),
+    };
+
     // ── Open audit log ────────────────────────────────────────────────────────
     if let Err(e) = std::fs::create_dir_all(&args.output) {
         crate::ui::print_warn(&format!("Cannot create output directory: {e}"));
-        return;
+        return Ok(());
     }
     let mut audit = match crate::logger::AuditLogger::new(&args.output) {
         Ok(a) => a,
         Err(e) => {
             crate::ui::print_warn(&format!("Cannot open audit log: {e:#}"));
-            return;
+            return Ok(());
         }
     };
+    if let Some(msg) = &same_volume_warning {
+        audit.log_warn(msg);
+    }
     crate::ui::print_info(&format!(
         "Audit log: {}",
         args.output.join("collection.log").display()
@@ -100,9 +148,18 @@ pub fn run_scan(args: ScanArgs) {
         audit.log_unverified(&t.origin, &t.path.display().to_string(), reason);
     }
 
+    for l in &links {
+        crate::ui::print_warn(&format!(
+            "Link not followed (unverified): {}  [{}]",
+            l.path.display(),
+            l.origin
+        ));
+        audit.log_link_not_followed(&l.origin, &l.path.display().to_string());
+    }
+
     if scannable.is_empty() {
         crate::ui::print_info("No scannable targets after filtering.");
-        return;
+        return Ok(());
     }
     crate::ui::print_info(&format!("{} target(s) to scan", scannable.len()));
 
@@ -133,6 +190,7 @@ pub fn run_scan(args: ScanArgs) {
 
     crate::ui::print_scan_summary(scannable.len(), matches.len(), network.len(), zip_result);
     audit.log_scan_summary(matches.len(), zip_result);
+    Ok(())
 }
 
 // ── Persistence target collection ─────────────────────────────────────────────
@@ -151,7 +209,9 @@ pub fn run_scan(args: ScanArgs) {
 ///
 /// Returns the targets with their origin. Nothing is opened here except the
 /// registry and the local task folder; the caller filters network paths.
-pub fn collect_persistence_targets() -> Vec<PersistenceTarget> {
+/// Symbolic links and other reparse points in the task folder are not
+/// followed; they are returned in [`PersistenceScan::links`].
+pub fn collect_persistence_targets() -> PersistenceScan {
     const RUN_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
 
     let tagged = |paths: Vec<PathBuf>, origin: &str| {
@@ -167,12 +227,16 @@ pub fn collect_persistence_targets() -> Vec<PersistenceTarget> {
     let mut raw: Vec<PersistenceTarget> = Vec::new();
     raw.extend(tagged(collect_run_key_hklm(RUN_KEY), "HKLM Run key"));
     raw.extend(tagged(collect_run_key_hkcu(RUN_KEY), "HKCU Run key"));
-    raw.extend(collect_tasks(r"C:\Windows\System32\Tasks"));
+    let tasks = collect_tasks(TASKS_DIR);
+    raw.extend(tasks.targets);
 
     // Deduplicate while preserving insertion order.
     let mut seen: HashSet<PathBuf> = HashSet::new();
     raw.retain(|t| seen.insert(t.path.clone()));
-    raw
+    PersistenceScan {
+        targets: raw,
+        links: tasks.links,
+    }
 }
 
 // ── Registry — thin platform wrappers ────────────────────────────────────────
@@ -300,23 +364,42 @@ fn collect_run_key_windows(
 ///
 /// Task Scheduler stores tasks as XML files with no file extension.
 /// Each `<Exec>` action contains a `<Command>` element with the executable.
-fn collect_tasks(tasks_dir: &str) -> Vec<PersistenceTarget> {
-    let mut paths = Vec::new();
+///
+/// Every entry is examined with `symlink_metadata` before it is opened. A
+/// symbolic link, junction or other reparse point (the task folder itself
+/// included) is neither opened nor walked into: it is returned in
+/// [`PersistenceScan::links`] with the folder it was found in.
+fn collect_tasks(tasks_dir: &str) -> PersistenceScan {
+    let mut found = PersistenceScan::default();
     let dir = Path::new(tasks_dir);
-    if dir.is_dir() {
-        collect_tasks_recursive(dir, &mut paths);
+    match std::fs::symlink_metadata(dir) {
+        Ok(md) if volume::is_reparse_point(&md) => found.links.push(PersistenceTarget {
+            path: dir.to_owned(),
+            origin: "Task Scheduler folder".to_owned(),
+        }),
+        Ok(md) if md.is_dir() => collect_tasks_recursive(dir, &mut found),
+        _ => {}
     }
-    paths
+    found
 }
 
-fn collect_tasks_recursive(dir: &Path, out: &mut Vec<PersistenceTarget>) {
+fn collect_tasks_recursive(dir: &Path, found: &mut PersistenceScan) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
-            collect_tasks_recursive(&path, out);
+        // Look at the entry itself, never at what a link points to.
+        let Ok(md) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if volume::is_reparse_point(&md) {
+            found.links.push(PersistenceTarget {
+                path,
+                origin: format!("Task folder {}", dir.display()),
+            });
+        } else if md.is_dir() {
+            collect_tasks_recursive(&path, found);
         } else {
             // Task Scheduler XML files are UTF-16 LE with BOM (0xFF 0xFE).
             // read_to_string() assumes UTF-8 and silently fails on them,
@@ -327,10 +410,12 @@ fn collect_tasks_recursive(dir: &Path, out: &mut Vec<PersistenceTarget>) {
                 let mut commands = Vec::new();
                 extract_commands_from_xml(&content, &mut commands);
                 let origin = format!("Task {}", path.display());
-                out.extend(commands.into_iter().map(|p| PersistenceTarget {
-                    path: p,
-                    origin: origin.clone(),
-                }));
+                found
+                    .targets
+                    .extend(commands.into_iter().map(|p| PersistenceTarget {
+                        path: p,
+                        origin: origin.clone(),
+                    }));
             }
         }
     }
@@ -847,9 +932,79 @@ mod tests {
     fn collect_persistence_targets_deduplicates() {
         // Smoke-test: must not panic, and the result must have no duplicates.
         // (On a real system this may return entries; on CI it returns an empty vec.)
-        let targets = collect_persistence_targets();
+        let targets = collect_persistence_targets().targets;
         let deduped: HashSet<_> = targets.iter().map(|t| &t.path).collect();
         assert_eq!(targets.len(), deduped.len());
+    }
+
+    fn task_xml(command: &str) -> String {
+        format!("<Task><Actions><Exec><Command>{command}</Command></Exec></Actions></Task>")
+    }
+
+    fn temp_tasks_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("washi_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Sub")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn collect_tasks_reads_ordinary_task_files() {
+        let dir = temp_tasks_dir("tasks_plain");
+        std::fs::write(dir.join("A"), task_xml(r"C:\Tools\a.exe")).unwrap();
+        std::fs::write(dir.join("Sub").join("B"), task_xml(r"C:\Tools\b.exe")).unwrap();
+
+        let found = collect_tasks(dir.to_str().unwrap());
+        let mut paths: Vec<_> = found.targets.iter().map(|t| t.path.clone()).collect();
+        paths.sort();
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from(r"C:\Tools\a.exe"),
+                PathBuf::from(r"C:\Tools\b.exe")
+            ]
+        );
+        assert!(found.links.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_tasks_does_not_follow_links() {
+        use std::os::unix::fs::symlink;
+        let dir = temp_tasks_dir("tasks_links");
+        let outside = temp_tasks_dir("tasks_links_outside");
+        std::fs::write(outside.join("Evil"), task_xml(r"C:\Evil\x.exe")).unwrap();
+        std::fs::write(dir.join("A"), task_xml(r"C:\Tools\a.exe")).unwrap();
+        symlink(outside.join("Evil"), dir.join("FileLink")).unwrap();
+        symlink(&outside, dir.join("Sub").join("DirLink")).unwrap();
+
+        let found = collect_tasks(dir.to_str().unwrap());
+        let paths: Vec<_> = found.targets.iter().map(|t| t.path.clone()).collect();
+        assert_eq!(paths, vec![PathBuf::from(r"C:\Tools\a.exe")]);
+        let mut links: Vec<_> = found.links.iter().map(|l| l.path.clone()).collect();
+        links.sort();
+        assert_eq!(
+            links,
+            vec![dir.join("FileLink"), dir.join("Sub").join("DirLink")]
+        );
+        assert!(
+            found
+                .links
+                .iter()
+                .all(|l| l.origin.starts_with("Task folder "))
+        );
+
+        // A linked task folder is not walked at all.
+        let root_link = dir.join("RootLink");
+        symlink(&outside, &root_link).unwrap();
+        let found = collect_tasks(root_link.to_str().unwrap());
+        assert!(found.targets.is_empty());
+        assert_eq!(found.links.len(), 1);
+        assert_eq!(found.links[0].origin, "Task Scheduler folder");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 
     #[test]
