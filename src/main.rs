@@ -232,7 +232,7 @@ fn run(no_args: bool) -> Result<()> {
     let uses_all_ntfs_token = definitions
         .iter()
         .any(|def| def.target_path.contains(ALL_NTFS_DRIVES_TOKEN));
-    let drive_discovery = if uses_all_ntfs_token && cli.volume.is_none() {
+    let mut drive_discovery = if uses_all_ntfs_token && cli.volume.is_none() {
         Some(discover_ntfs_drives())
     } else {
         None
@@ -299,9 +299,28 @@ fn run(no_args: bool) -> Result<()> {
         ui::print_warn(note);
     }
 
+    // ── %AllNtfsDrives%: leave out the output volume ────────────────────────
+    // Drives found automatically never include the output volume (unless
+    // --allow-same-volume-output asks to collect it too). Explicit targets
+    // are not touched: an output on one of them is refused below.
+    let excluded_drives = match drive_discovery.as_mut() {
+        Some(discovery) => {
+            let (kept, excluded) = volume::exclude_output_volume(
+                &discovery.ntfs,
+                &volume::output_volume(&output_base),
+                cli.allow_same_volume_output,
+            );
+            discovery.ntfs = kept;
+            excluded
+        }
+        None => Vec::new(),
+    };
+    let exclusion_note = volume::exclusion_note(&excluded_drives, cli.dry_run);
+
     // ── Same-volume guard: before the output directory is created ────────────
     // A real run writes evidence (and --mem / --zip output) under output_base;
-    // a dry run writes nothing and only warns.
+    // a dry run writes nothing and only warns. The drives kept above are part
+    // of the targets.
     let target_volumes =
         collection_target_volumes(&definitions, cli.volume, drive_discovery.as_ref());
     let guard = |dir: &Path| {
@@ -328,6 +347,9 @@ fn run(no_args: bool) -> Result<()> {
         }
         volume::Action::Refuse(msg) => return Err(volume::Refused(msg).into()),
     };
+    if let Some(note) = &exclusion_note {
+        ui::print_warn(note);
+    }
 
     // ── Dry-run path: resolve and print, then exit ───────────────────────────
     if cli.dry_run {
@@ -350,6 +372,9 @@ fn run(no_args: bool) -> Result<()> {
     }
     if let Some(msg) = &same_volume_warning {
         audit.log_warn(msg);
+    }
+    if let Some(note) = &exclusion_note {
+        audit.log_warn(note);
     }
     for note in hostname_note.iter().chain(category_notes.iter()) {
         audit.log_warn(note);

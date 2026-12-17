@@ -253,6 +253,51 @@ pub fn stricter(a: Action, b: Action) -> Action {
     if rank(&b) > rank(&a) { b } else { a }
 }
 
+/// Split the drives found by `%AllNtfsDrives%` into those kept for collection
+/// and those excluded because the output directory is on them.
+///
+/// Only automatically expanded drives are ever excluded: a volume named
+/// explicitly (`--volume`, a concrete `target_path`) stays a target, so an
+/// output on it is still refused by [`decide`]. Nothing is excluded when the
+/// output is on the network or on an unidentified volume (that case is
+/// refused by [`decide`]), or when `allow` (`--allow-same-volume-output`) asks
+/// to collect the output volume as well.
+///
+/// Returns `(kept, excluded)`, both in the order of `auto`.
+pub fn exclude_output_volume(
+    auto: &[char],
+    output: &VolumeId,
+    allow: bool,
+) -> (Vec<char>, Vec<char>) {
+    let out = match output {
+        VolumeId::Drive(d) if !allow => *d,
+        _ => return (auto.to_vec(), Vec::new()),
+    };
+    auto.iter()
+        .copied()
+        .partition(|d| !d.eq_ignore_ascii_case(&out))
+}
+
+/// The note recorded once per run for the excluded drives.
+pub fn exclusion_note(excluded: &[char], dry_run: bool) -> Option<String> {
+    if excluded.is_empty() {
+        return None;
+    }
+    let list = excluded
+        .iter()
+        .map(|d| format!("{d}:"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let verb = if dry_run {
+        "would be excluded"
+    } else {
+        "excluded"
+    };
+    Some(format!(
+        "Output volume {list} {verb} from %AllNtfsDrives% collection targets"
+    ))
+}
+
 /// Volumes named by a list of input path strings (network and unidentified
 /// paths are left out: network inputs are never opened).
 pub fn target_volumes<'a>(paths: impl IntoIterator<Item = &'a str>) -> BTreeSet<char> {
@@ -279,13 +324,18 @@ pub fn guard_output(
     allow: bool,
     writes: bool,
 ) -> Action {
+    let vol = output_volume(output);
+    decide(&check_output_volume(&vol, targets), targets, allow, writes)
+}
+
+/// Volume the output directory really lands on (see [`guard_output`]).
+pub fn output_volume(output: &std::path::Path) -> VolumeId {
     let absolute = std::path::absolute(output).unwrap_or_else(|_| output.to_owned());
     let text = absolute.to_string_lossy();
-    let vol = match netpath::check(&text) {
+    match netpath::check(&text) {
         Some(reason) => VolumeId::Network(reason),
         None => resolve_output_volume(&text, &mut fs_probe),
-    };
-    decide(&check_output_volume(&vol, targets), targets, allow, writes)
+    }
 }
 
 /// True when `md` (from `symlink_metadata`) is a symbolic link or any other
@@ -621,6 +671,100 @@ mod tests {
         assert_eq!(stricter(w.clone(), r.clone()), r);
         assert_eq!(stricter(r.clone(), Action::Proceed), r);
         assert_eq!(stricter(w.clone(), Action::Warn("x".into())), w);
+    }
+
+    // ── %AllNtfsDrives% exclusion (expected examples) ─────────────────────────
+
+    /// One collection run, as main does it: exclude the output volume from
+    /// the automatically expanded drives, then guard against explicit targets
+    /// plus the drives kept. Returns (kept, excluded, action).
+    fn plan(
+        explicit: &[char],
+        auto: &[char],
+        output: &str,
+        allow: bool,
+    ) -> (Vec<char>, Vec<char>, Action) {
+        let out = resolve(output, &[], &[]);
+        let (kept, excluded) = exclude_output_volume(auto, &out, allow);
+        let targets: BTreeSet<char> = explicit.iter().chain(kept.iter()).copied().collect();
+        let action = decide(&check_output_volume(&out, &targets), &targets, allow, true);
+        (kept, excluded, action)
+    }
+
+    #[test]
+    fn auto_expanded_output_volume_is_excluded_and_run_proceeds() {
+        let (kept, excluded, action) = plan(&[], &['C', 'E'], r"E:\Evidence", false);
+        assert_eq!(kept, vec!['C']);
+        assert_eq!(excluded, vec!['E']);
+        assert_eq!(action, Action::Proceed);
+        assert_eq!(
+            exclusion_note(&excluded, false).as_deref(),
+            Some("Output volume E: excluded from %AllNtfsDrives% collection targets")
+        );
+    }
+
+    #[test]
+    fn allow_flag_keeps_output_volume_and_warns() {
+        let (kept, excluded, action) = plan(&[], &['C', 'E'], r"E:\Evidence", true);
+        assert_eq!(kept, vec!['C', 'E']);
+        assert!(excluded.is_empty());
+        assert!(exclusion_note(&excluded, false).is_none());
+        match action {
+            Action::Warn(msg) => assert!(msg.contains(ALLOW_FLAG), "{msg}"),
+            other => panic!("expected Warn, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn explicit_volume_on_output_is_refused() {
+        // --volume E: (no automatic expansion happens with --volume).
+        let (_, excluded, action) = plan(&['E'], &[], r"E:\Evidence", false);
+        assert!(excluded.is_empty());
+        assert!(matches!(action, Action::Refuse(_)), "{action:?}");
+    }
+
+    #[test]
+    fn explicit_wins_over_automatic_expansion() {
+        let (_, _, action) = plan(&['E'], &['C', 'E'], r"E:\Evidence", false);
+        assert!(matches!(action, Action::Refuse(_)), "{action:?}");
+        // Lower-case output drive letter: same result.
+        let (_, _, action) = plan(&['E'], &['C', 'E'], r"e:\Evidence", false);
+        assert!(matches!(action, Action::Refuse(_)), "{action:?}");
+    }
+
+    #[test]
+    fn only_automatic_drive_is_output_leaves_no_ntfs_target() {
+        let (kept, excluded, action) = plan(&[], &['E'], r"E:\Evidence", false);
+        assert!(kept.is_empty());
+        assert_eq!(excluded, vec!['E']);
+        assert_eq!(action, Action::Proceed);
+    }
+
+    #[test]
+    fn network_output_excludes_nothing_and_proceeds() {
+        let (kept, excluded, action) = plan(&[], &['C'], r"\\server\share\Evidence", false);
+        assert_eq!(kept, vec!['C']);
+        assert!(excluded.is_empty());
+        assert_eq!(action, Action::Proceed);
+    }
+
+    #[test]
+    fn unknown_output_volume_excludes_nothing_and_is_still_refused() {
+        let (kept, excluded, action) = plan(&[], &['C', 'E'], r"\\?\Volume{0123}\Evidence", false);
+        assert_eq!(kept, vec!['C', 'E']);
+        assert!(excluded.is_empty());
+        assert!(matches!(action, Action::Refuse(_)), "{action:?}");
+    }
+
+    #[test]
+    fn exclusion_compares_drive_letters_without_case() {
+        let (kept, excluded) = exclude_output_volume(&['c', 'e'], &VolumeId::Drive('E'), false);
+        assert_eq!(kept, vec!['c']);
+        assert_eq!(excluded, vec!['e']);
+        assert_eq!(
+            exclusion_note(&['E'], true).as_deref(),
+            Some("Output volume E: would be excluded from %AllNtfsDrives% collection targets")
+        );
     }
 
     #[test]
