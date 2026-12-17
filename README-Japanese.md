@@ -351,7 +351,7 @@ washi はネットワーク上の入力パスを開きません。対象は UNC 
 
 出力フォルダ名・カテゴリ名・ファイル名に Windows で使えない文字（`\ / : * ? " < > |` など）、予約名（`CON`、`NUL`、`COM1` など）、末尾のドットや空白が含まれる場合は、変換して（例: `:` → `_`、`CON` → `_CON`）収集を続けます。通常の名前は変わりません。変換は `collection.log` に記録されます（`COMPUTERNAME` とカテゴリ名は `[WARN ]` 行、各ファイルは通常の `[OK   ]` 行の `収集元 -> 出力先`）。
 
-出力先が収集対象と同じボリュームにある場合（例: `C:` を収集しながら `-o C:\Evidence`）、washi は何も書き込まずに停止します。外付けディスクなど別のボリュームを出力先にしてください。NTFS アーティファクトが使う `%AllNtfsDrives%` はすべての NTFS ドライブを対象にするため、NTFS でフォーマットした外付けディスクも収集対象のボリュームになります。exFAT のディスクを使うか、`--volume` や `--category` で対象を絞るか、`--allow-same-volume-output` を付けてください。`--allow-same-volume-output` を付けると続行し、同一ボリュームへの出力であることを `collection.log` に警告として記録します。`--dry-run` では警告の表示のみです。ネットワーク共有の出力先はこの確認の対象外です。
+出力先は外付けディスクなど別のボリュームにしてください。NTFS アーティファクトが使う `%AllNtfsDrives%` の自動展開からは出力先のボリュームが自動で除外されるため、NTFS でフォーマットした外付けディスクは収集されません。除外したことは画面と `collection.log` に記録されます（`Output volume E: excluded from %AllNtfsDrives% collection targets`）。明示的に指定した対象（`--volume` や `config.yaml` の具体的な `target_path`）と出力先が同じボリュームの場合（例: `C:` を収集しながら `-o C:\Evidence`）は、何も書き込まずに停止します。`--allow-same-volume-output` を付けると明示的に許可でき、出力先のボリュームも（`%AllNtfsDrives%` を含めて）収集対象のまま続行し、同一ボリュームへの出力であることを `collection.log` に警告として記録します。`--dry-run` ではこれらの表示のみです。ネットワーク共有の出力先はこの確認の対象外です。
 
 ---
 
