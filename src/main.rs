@@ -116,6 +116,27 @@ struct NtfsDriveDiscovery {
     skipped: Vec<char>,
     /// Drive letters mapped to a network location: never accessed.
     network: Vec<char>,
+    /// NTFS drives left out because the output directory is on them.
+    excluded: Vec<char>,
+}
+
+impl NtfsDriveDiscovery {
+    /// Why `%AllNtfsDrives%` has no drive to collect: none was detected, or
+    /// every detected one was excluded as the output volume.
+    fn no_drives_message(&self) -> String {
+        if self.excluded.is_empty() {
+            return format!("no NTFS drives detected for {ALL_NTFS_DRIVES_TOKEN}");
+        }
+        let list = self
+            .excluded
+            .iter()
+            .map(|d| format!("{d}:"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "no NTFS drives left for {ALL_NTFS_DRIVES_TOKEN}: every detected NTFS drive was excluded as the output volume ({list})"
+        )
+    }
 }
 
 // ── Entry point ───────────────────────────────────────────────────────────────
@@ -311,6 +332,7 @@ fn run(no_args: bool) -> Result<()> {
                 cli.allow_same_volume_output,
             );
             discovery.ntfs = kept;
+            discovery.excluded = excluded.clone();
             excluded
         }
         None => Vec::new(),
@@ -430,14 +452,14 @@ fn run(no_args: bool) -> Result<()> {
         let target_paths =
             expand_target_paths(&def.target_path, cli.volume, drive_discovery.as_ref());
         if target_paths.is_empty() {
+            let reason = drive_discovery
+                .as_ref()
+                .map(NtfsDriveDiscovery::no_drives_message)
+                .unwrap_or_else(|| "no NTFS drives available for %AllNtfsDrives%".to_owned());
             if cli.verbose {
-                ui::print_skip(
-                    &def.category,
-                    &def.name,
-                    "no NTFS drives available for %AllNtfsDrives%",
-                );
+                ui::print_skip(&def.category, &def.name, &reason);
             }
-            audit.log_warn("no NTFS drives available for %AllNtfsDrives%");
+            audit.log_warn(&reason);
             n_skip += 1;
             cat_skip += 1;
             continue;
@@ -907,7 +929,7 @@ fn report_drive_discovery(
 
     if with_ui {
         if discovery.ntfs.is_empty() {
-            ui::print_warn("no NTFS drives detected for %AllNtfsDrives%");
+            ui::print_warn(&discovery.no_drives_message());
         } else {
             let list = discovery
                 .ntfs
@@ -940,7 +962,7 @@ fn report_drive_discovery(
             );
         }
         if discovery.ntfs.is_empty() {
-            logger.log_warn("no NTFS drives detected for %AllNtfsDrives%");
+            logger.log_warn(&discovery.no_drives_message());
         } else {
             let list = discovery
                 .ntfs
@@ -962,5 +984,44 @@ fn report_drive_discovery(
                 "skipping non-NTFS or inaccessible drives: {skipped}"
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_drives_message_tells_undetected_from_excluded() {
+        let none = NtfsDriveDiscovery::default();
+        assert_eq!(
+            none.no_drives_message(),
+            "no NTFS drives detected for %AllNtfsDrives%"
+        );
+
+        let all_excluded = NtfsDriveDiscovery {
+            excluded: vec!['E'],
+            ..Default::default()
+        };
+        assert_eq!(
+            all_excluded.no_drives_message(),
+            "no NTFS drives left for %AllNtfsDrives%: every detected NTFS drive was excluded as the output volume (E:)"
+        );
+    }
+
+    #[test]
+    fn excluded_drive_is_written_to_the_log_as_the_reason() {
+        let dir = std::env::temp_dir().join(format!("washi_main_excluded_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut audit = logger::AuditLogger::new(&dir).unwrap();
+        let discovery = NtfsDriveDiscovery {
+            excluded: vec!['E'],
+            ..Default::default()
+        };
+        report_drive_discovery(Some(&discovery), false, Some(&mut audit));
+        let log = std::fs::read_to_string(dir.join("collection.log")).unwrap();
+        assert!(log.contains("excluded as the output volume (E:)"), "{log}");
+        assert!(!log.contains("no NTFS drives detected"), "{log}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
