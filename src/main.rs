@@ -1,3 +1,4 @@
+mod archive;
 mod collector;
 mod config;
 mod exttools;
@@ -20,7 +21,6 @@ use config::CollectionFilter;
 use netpath::BlockedPath;
 use ntfs_reader::NtfsReader;
 use std::collections::{BTreeSet, HashSet};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 // ── CLI definition ────────────────────────────────────────────────────────────
@@ -607,7 +607,10 @@ fn run(no_args: bool) -> Result<()> {
 
     // ── ZIP archive ──────────────────────────────────────────────────────────
     if cli.zip {
-        let zip_path = create_zip(&output_base).context("failed to create ZIP archive")?;
+        // Everything collected is already on disk and logged; a ZIP failure is
+        // logged by zip_directory and only turns the exit code into an error.
+        let zip_path = archive::zip_directory(&output_base, &mut audit)
+            .context("failed to create ZIP archive")?;
         ui::print_info(&format!("Archive: {}", zip_path.display()));
     }
 
@@ -960,67 +963,4 @@ fn report_drive_discovery(
             ));
         }
     }
-}
-
-// ── ZIP archive ───────────────────────────────────────────────────────────────
-
-/// Compress the entire `output_base` directory into `<output_base>.zip`,
-/// placed in the same parent directory.
-///
-/// Returns the path of the created ZIP file.
-fn create_zip(output_base: &Path) -> Result<PathBuf> {
-    let zip_path = output_base.with_extension("zip");
-    let zip_file = std::fs::File::create(&zip_path)
-        .with_context(|| format!("cannot create '{}'", zip_path.display()))?;
-
-    let mut zip = zip::ZipWriter::new(zip_file);
-    let options = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated);
-
-    // Walk every file under output_base and add it with a path relative to
-    // output_base's *parent* so the archive contains e.g. HOSTNAME/Registry/...
-    let base_parent = output_base.parent().unwrap_or(output_base);
-
-    for entry in walkdir(output_base)? {
-        let rel = entry
-            .strip_prefix(base_parent)
-            .context("failed to compute relative path for ZIP entry")?;
-
-        // Use forward slashes inside the archive (ZIP spec).
-        let zip_name = rel.to_string_lossy().replace('\\', "/");
-
-        zip.start_file(&zip_name, options)
-            .with_context(|| format!("failed to add '{zip_name}' to archive"))?;
-
-        let data = std::fs::read(&entry)
-            .with_context(|| format!("failed to read '{}' for archiving", entry.display()))?;
-        zip.write_all(&data)
-            .with_context(|| format!("failed to write '{zip_name}' to archive"))?;
-    }
-
-    zip.finish().context("failed to finalise ZIP archive")?;
-    Ok(zip_path)
-}
-
-/// Recursively collect all *file* paths under `dir`, sorted for determinism.
-fn walkdir(dir: &Path) -> Result<Vec<PathBuf>> {
-    let mut files = Vec::new();
-    collect_files(dir, &mut files)?;
-    files.sort();
-    Ok(files)
-}
-
-fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
-    for entry in std::fs::read_dir(dir)
-        .with_context(|| format!("cannot read directory '{}'", dir.display()))?
-    {
-        let entry = entry.with_context(|| format!("error reading entry in '{}'", dir.display()))?;
-        let path = entry.path();
-        if path.is_dir() {
-            collect_files(&path, out)?;
-        } else {
-            out.push(path);
-        }
-    }
-    Ok(())
 }

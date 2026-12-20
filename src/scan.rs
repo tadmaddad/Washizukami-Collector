@@ -1,9 +1,9 @@
 use std::collections::HashSet;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
+use crate::archive::EvidenceZip;
 use crate::netpath;
 use crate::volume;
 
@@ -180,9 +180,12 @@ pub fn run_scan(args: ScanArgs) -> Result<()> {
         None
     } else {
         match create_infected_zip(&zip_path, &matches, &mut audit) {
-            Ok(()) => Some(zip_path.as_path()),
+            Ok(true) => Some(zip_path.as_path()),
+            // Incomplete: already shown and logged, not reported as a result.
+            Ok(false) => None,
             Err(e) => {
                 crate::ui::print_warn(&format!("infected.zip: {e:#}"));
+                audit.log_zip_fail(&zip_path, &format!("ZIP was not created: {e:#}"));
                 None
             }
         }
@@ -626,17 +629,15 @@ fn run_yara_scan(yara_path: &Path, rules: &Path, targets: &[&PathBuf]) -> Vec<Sc
 /// opened, and every entry name is built by [`zip_entry_name`] (no `..`, `.`,
 /// root or drive colon) and made unique by [`unique_entry_name`]. Each
 /// path → entry mapping is written to the audit log.
+///
+/// Returns whether every file was stored; failures are logged by
+/// [`EvidenceZip`].
 fn create_infected_zip(
     zip_path: &Path,
     matches: &[ScanMatch],
     audit: &mut crate::logger::AuditLogger,
-) -> anyhow::Result<()> {
-    let file = std::fs::File::create(zip_path)
-        .map_err(|e| anyhow::anyhow!("cannot create '{}': {e}", zip_path.display()))?;
-
-    let mut zip = zip::ZipWriter::new(file);
-    let options = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated);
+) -> Result<bool> {
+    let mut zip = EvidenceZip::create(zip_path)?;
     let mut used: HashSet<String> = HashSet::new();
 
     for m in matches {
@@ -656,25 +657,12 @@ fn create_infected_zip(
             continue;
         };
         let entry_name = unique_entry_name(&base_name, &mut used);
-        audit.log_scan_archive_entry(&m.path, &entry_name);
-
-        zip.start_file(&entry_name, options)
-            .map_err(|e| anyhow::anyhow!("zip entry '{}': {e}", entry_name))?;
-
-        match std::fs::read(&m.path) {
-            Ok(data) => zip
-                .write_all(&data)
-                .map_err(|e| anyhow::anyhow!("write '{}': {e}", entry_name))?,
-            Err(e) => {
-                // Log and skip unreadable files rather than aborting the archive.
-                eprintln!("[WARN] Cannot read '{}': {e}", m.path.display());
-            }
+        if zip.add_file(&m.path, &entry_name, audit) {
+            audit.log_scan_archive_entry(&m.path, &entry_name);
         }
     }
 
-    zip.finish()
-        .map_err(|e| anyhow::anyhow!("finalise zip: {e}"))?;
-    Ok(())
+    Ok(zip.finish(audit))
 }
 
 /// Build a safe in-archive name from a matched file path.
@@ -1093,5 +1081,41 @@ mod tests {
         assert_eq!(unique_entry_name("noext", &mut used), "noext~2");
         assert_eq!(unique_entry_name(".hidden", &mut used), ".hidden");
         assert_eq!(unique_entry_name(".hidden", &mut used), ".hidden~2");
+    }
+
+    #[test]
+    fn infected_zip_numbers_duplicates_and_logs_unreadable_files() {
+        let dir = temp_tasks_dir("infected");
+        let file = dir.join("x.exe");
+        std::fs::write(&file, b"generated sample").unwrap();
+        // Opening (Windows) or reading (Unix) a directory as a file fails.
+        let unreadable = dir.join("unreadable");
+        std::fs::create_dir_all(&unreadable).unwrap();
+        let zip_path = dir.join("infected.zip");
+        let hit = |path: &Path| ScanMatch {
+            path: path.to_owned(),
+            rules: vec!["r".to_owned()],
+        };
+
+        let mut audit = crate::logger::AuditLogger::new(&dir).unwrap();
+        assert!(create_infected_zip(&zip_path, &[hit(&file), hit(&file)], &mut audit).unwrap());
+        let base = zip_entry_name(&file.to_string_lossy()).unwrap();
+        let second = format!("{}~2.exe", base.strip_suffix(".exe").unwrap());
+        let names = |zip: &Path| -> Vec<String> {
+            let archive = zip::ZipArchive::new(std::fs::File::open(zip).unwrap()).unwrap();
+            archive.file_names().map(str::to_owned).collect()
+        };
+        assert_eq!(names(&zip_path), [base.clone(), second.clone()]);
+
+        let matches = [hit(&unreadable), hit(&file)];
+        assert!(!create_infected_zip(&zip_path, &matches, &mut audit).unwrap());
+        assert_eq!(names(&zip_path), [base]);
+
+        let log = std::fs::read_to_string(dir.join("collection.log")).unwrap();
+        assert!(log.contains(&format!("-> infected.zip:{second}")), "{log}");
+        assert!(!log.contains(&format!("{} -> ", unreadable.display())));
+        assert!(log.contains("[FAIL ] [zip         ]"), "{log}");
+        assert!(log.contains("ZIP is incomplete: 1 file(s) failed"), "{log}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
