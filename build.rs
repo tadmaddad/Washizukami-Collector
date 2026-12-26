@@ -1,13 +1,28 @@
+#[path = "build_support/commit.rs"]
+mod commit;
+
 fn main() {
+    // Version record for collection.log (all targets).
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    commit::emit(std::path::Path::new(&manifest_dir));
+    for path in [
+        "src",
+        "artifacts",
+        "Cargo.toml",
+        "Cargo.lock",
+        "build.rs",
+        "build_support",
+    ] {
+        println!("cargo:rerun-if-changed={path}");
+    }
+
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
 
     println!("cargo:rerun-if-changed=assets/washi.ico");
-    println!("cargo:rerun-if-changed=build.rs");
 
     let out_dir = std::env::var("OUT_DIR").unwrap();
-    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
 
     // Absolute path to the icon so windres can find it regardless of CWD.
     let icon_path = format!("{}/assets/washi.ico", manifest_dir).replace('\\', "/");

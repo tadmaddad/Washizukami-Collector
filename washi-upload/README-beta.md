@@ -95,8 +95,8 @@ again.
 - The only reference hash is the collection-time SHA-256 in `collection.log`.
   It is copied into the report as `sha256_expected` where the file can be
   matched (`sha256_source: collection_log`). Otherwise `sha256_source` is
-  `none` (for example `memory.dmp`). washi-upload never makes a reference
-  hash of its own.
+  `none` (for example `memory.dmp` collected with `--no-mem-hash` or by an
+  older washi). washi-upload never makes a reference hash of its own.
 - **Hashes are compared only with `--verify`.** By default, a file that
   changed after collection is **not detected** and is uploaded as it is.
   Checking for tampering or change is the receiving side's job: after
@@ -112,6 +112,8 @@ again.
   interrupts the run, run the same command again: files already uploaded are
   confirmed on S3 and skipped, and multipart uploads continue from the parts
   already in S3.
+- `upload-report.json` records the washi-upload version (`tool_version`) and
+  the source commit it was built from (`build_commit`).
 - Collected files are only read. washi-upload writes only
   `upload-state.json`, `upload.log` and `upload-report.json`, and never
   touches `collection.log`.

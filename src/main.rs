@@ -7,6 +7,7 @@ mod netpath;
 mod ntfs_reader;
 mod path_resolver;
 mod privileges;
+mod runrecord;
 mod safename;
 mod scan;
 mod ui;
@@ -20,6 +21,7 @@ use collector::{CollectionStatus, RawCollector, collect_artifact};
 use config::CollectionFilter;
 use netpath::BlockedPath;
 use ntfs_reader::NtfsReader;
+use runrecord::{RunRecord, yes_no};
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -73,6 +75,11 @@ struct Cli {
     /// The dump is written to <output_dir>/memory.dmp.
     #[arg(long)]
     mem: bool,
+
+    /// With --mem: do not compute the SHA-256 of memory.dmp. The omission is
+    /// recorded in the log. By default the hash is computed and recorded.
+    #[arg(long, requires = "mem")]
+    no_mem_hash: bool,
 
     /// Collect from all discovered Volume Shadow Copy snapshots and always
     /// include the live volume paths.
@@ -180,6 +187,7 @@ fn run(no_args: bool) -> Result<()> {
             zip: false,
             volume: None,
             mem: false,
+            no_mem_hash: false,
             vss: false,
             verbose: false,
             allow_same_volume_output: false,
@@ -248,7 +256,7 @@ fn run(no_args: bool) -> Result<()> {
     };
 
     // ── Load artifact definitions ────────────────────────────────────────────
-    let definitions = config::load_artifacts(&exe_dir, cli_filter_opt)?;
+    let (definitions, config_file) = config::load_artifacts(&exe_dir, cli_filter_opt)?;
 
     let uses_all_ntfs_token = definitions
         .iter()
@@ -389,6 +397,48 @@ fn run(no_args: bool) -> Result<()> {
 
     // ── Open audit log ───────────────────────────────────────────────────────
     let mut audit = logger::AuditLogger::new(&output_base)?;
+    let run_record = RunRecord::start(
+        &mut audit,
+        &runrecord::BUILD,
+        &[
+            ("Mode", "collect".to_owned()),
+            ("Categories", describe_categories(&cli_filter)),
+            (
+                "Options",
+                format!(
+                    "zip={} mem={} no-mem-hash={} vss={} volume={} verbose={} allow-same-volume-output={}",
+                    yes_no(cli.zip),
+                    yes_no(cli.mem),
+                    yes_no(cli.no_mem_hash),
+                    yes_no(cli.vss),
+                    cli.volume
+                        .map_or_else(|| "(not set)".to_owned(), |v| v.to_string()),
+                    yes_no(cli.verbose),
+                    yes_no(cli.allow_same_volume_output),
+                ),
+            ),
+            (
+                "Output",
+                format!(
+                    "{} ({})",
+                    output_base.display(),
+                    if cli.output.is_some() {
+                        "--output"
+                    } else {
+                        "default"
+                    }
+                ),
+            ),
+            (
+                "Config file",
+                match &config_file {
+                    Some(c) => format!("{} (SHA256: {})", c.path.display(), c.sha256),
+                    None => "none (built-in definitions only)".to_owned(),
+                },
+            ),
+            ("Artifact definitions", definitions.len().to_string()),
+        ],
+    );
     if let Some(msg) = &output_network_warning {
         audit.log_warn(msg);
     }
@@ -405,8 +455,11 @@ fn run(no_args: bool) -> Result<()> {
     report_drive_discovery(drive_discovery.as_ref(), true, Some(&mut audit));
 
     // ── Memory dump (winpmem) — runs before artifact collection ───────────────
-    if cli.mem {
-        exttools::run_winpmem(&exe_dir, &output_base, &mut audit).context("memory dump failed")?;
+    if cli.mem
+        && let Err(e) = exttools::run_winpmem(&exe_dir, &output_base, !cli.no_mem_hash, &mut audit)
+    {
+        run_record.finish(&mut audit);
+        return Err(e.context("memory dump failed"));
     }
 
     // ── Collection loop ──────────────────────────────────────────────────────
@@ -631,9 +684,13 @@ fn run(no_args: bool) -> Result<()> {
     if cli.zip {
         // Everything collected is already on disk and logged; a ZIP failure is
         // logged by zip_directory and only turns the exit code into an error.
-        let zip_path = archive::zip_directory(&output_base, &mut audit)
-            .context("failed to create ZIP archive")?;
+        run_record.collection_finished(&mut audit);
+        let zipped = archive::zip_directory(&output_base, &mut audit);
+        run_record.finish(&mut audit);
+        let zip_path = zipped.context("failed to create ZIP archive")?;
         ui::print_info(&format!("Archive: {}", zip_path.display()));
+    } else {
+        run_record.finish(&mut audit);
     }
 
     Ok(())
@@ -823,6 +880,17 @@ fn collection_target_volumes(
 /// Where a collection path came from, for `collection.log`.
 fn artifact_origin(def: &config::ArtifactDefinition) -> String {
     format!("artifact '{}' [{}]", def.name, def.category)
+}
+
+/// The `--category` selection, for `collection.log`.
+fn describe_categories(filter: &CollectionFilter) -> String {
+    if !filter.enabled_categories.is_empty() {
+        format!("only {}", filter.enabled_categories.join(", "))
+    } else if !filter.disabled_categories.is_empty() {
+        format!("all except {}", filter.disabled_categories.join(", "))
+    } else {
+        "all (no --category)".to_owned()
+    }
 }
 
 // ── Volume override ───────────────────────────────────────────────────────────

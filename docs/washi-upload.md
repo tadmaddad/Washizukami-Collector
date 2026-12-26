@@ -211,7 +211,7 @@ a best-effort basis. The value of `sha256_source` is recorded in both
 | `sha256_source` | When |
 |---|---|
 | `collection_log` | `collection.log` has an `[OK]` line for the file. `sha256_expected` is that collection-time hash. |
-| `none` | No reference. There is no `[OK]` line, for example `memory.dmp` from `--mem` (which has only `[TOOL]` lines), `collection.log` itself, or any file in a folder without `collection.log`. The file is uploaded as it is, and is never verified, even with `--verify`. |
+| `none` | No reference. There is no `[OK]` line, for example `collection.log` itself, `memory.dmp` collected with `--no-mem-hash` or by a washi version that did not hash it, or any file in a folder without `collection.log`. The file is uploaded as it is, and is never verified, even with `--verify`. |
 
 `collection.log` records absolute destination paths from the collection
 machine. A line is matched to a file here as follows:
@@ -341,7 +341,9 @@ is uploaded again (on a versioned bucket, the earlier versions are kept).
   again to resume. A run killed outright (SIGKILL, power loss) leaves no
   marker: the log simply stops.
 - `upload-report.json` is the machine-readable report. It contains:
-    - the tool version, start and end times (UTC and local), the host, the
+    - the tool version and the source commit of the build (`build_commit`;
+      `-dirty` if the tree had uncommitted changes, `unknown` if it was built
+      without git), start and end times (UTC and local), the host, the
       exit code and `verify_performed`;
     - the destination and the authentication method (no secrets);
     - the bucket check results and the `collection.log` statistics;

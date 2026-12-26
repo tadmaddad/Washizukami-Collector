@@ -108,6 +108,7 @@ Options:
       --dry-run                    Display path resolution results only (no files are collected)
       --zip                        Generate a ZIP archive after collection
       --mem                        Capture memory dump with tools\winpmem*.exe (runs before collection)
+      --no-mem-hash                With --mem: skip the SHA-256 of memory.dmp (the log records that it was skipped)
       --vss                        Collect from all discovered Volume Shadow Copy snapshots
                                    and always include the live volume.
       --volume <LETTER>            Override the source drive letter for all artifact collection.
@@ -327,12 +328,28 @@ washi.exe --category Paging
 ### Audit Log Format
 
 ```
+[2026-03-21T10:29:58+0900] [INFO ] [run         ] Run started: 2026-03-21T10:29:58+09:00
+[2026-03-21T10:29:58+0900] [INFO ] [run         ] Tool: washi 0.9.0
+[2026-03-21T10:29:58+0900] [INFO ] [run         ] Build commit: 0123456789ab
+[2026-03-21T10:29:58+0900] [INFO ] [run         ] Build target: x86_64-pc-windows-gnu
+[2026-03-21T10:29:58+0900] [INFO ] [run         ] Host: HOSTNAME
+[2026-03-21T10:29:58+0900] [INFO ] [run         ] OS: Windows 11 Pro 24H2 (build 26100.2314)
+[2026-03-21T10:29:58+0900] [INFO ] [run         ] Administrator: yes
+[2026-03-21T10:29:58+0900] [INFO ] [run         ] Mode: collect
+[2026-03-21T10:29:58+0900] [INFO ] [run         ] Categories: all (no --category)
+[2026-03-21T10:29:58+0900] [INFO ] [run         ] Options: zip=no mem=yes no-mem-hash=no vss=no volume=(not set) verbose=no allow-same-volume-output=no
+[2026-03-21T10:29:58+0900] [INFO ] [run         ] Output: E:\washi\HOSTNAME_ALL_20260321102958 (default)
+[2026-03-21T10:29:58+0900] [INFO ] [run         ] Config file: E:\washi\config.yaml (SHA256: abcd1234...)
+[2026-03-21T10:29:58+0900] [INFO ] [run         ] Artifact definitions: 45
+[2026-03-21T10:29:58+0900] [TOOL ] [winpmem_x64 ] Starting: tools\winpmem_x64.exe -> HOSTNAME_ALL_20260321102958\memory.dmp
+[2026-03-21T10:29:59+0900] [TOOL ] [winpmem_x64 ] Success (exit 0): tools\winpmem_x64.exe
+[2026-03-21T10:29:59+0900] [OK   ] [winpmem_x64 ] physical memory -> HOSTNAME_ALL_20260321102958\memory.dmp (17179869184 bytes, SHA256: abcd1234...)
 [2026-03-21T10:30:00+0900] [OK   ] [NTFS        ] C:\Windows\System32\config\SAM -> HOSTNAME_ALL_20260418120000\Registry\C\Windows\System32\config\SAM (262144 bytes, SHA256: abcd1234...)
 [2026-03-21T10:30:01+0900] [SKIP ] [-           ] C:\path\missing — file not found
 [2026-03-21T10:30:01+0900] [SKIP ] [network     ] \\fileserver\share\app.log — unverified: network path (UNC), not opened (source: artifact 'App Log' [Custom])
 [2026-03-21T10:30:02+0900] [FAIL ] [-           ] C:\path\locked — <error>
-[2026-03-21T10:30:03+0900] [TOOL ] [winpmem_x64 ] Starting: tools\winpmem_x64.exe -> HOSTNAME_ALL_20260418120000\memory.dmp
 [2026-03-21T10:30:10+0900] [INFO ] [-           ] Complete — OK: 141  Skipped: 1  Failed: 0
+[2026-03-21T10:30:10+0900] [INFO ] [run         ] Run finished: 2026-03-21T10:30:10+09:00 (elapsed 12.0 s)
 
 # When running washi.exe scan
 [2026-03-23T11:00:00+0900] [SCAN ] [yr          ] Starting scan — engine: ./tools/yr.exe  rules: malware.yar  targets: 59  network paths not opened: 0
@@ -340,6 +357,21 @@ washi.exe --category Paging
 [2026-03-23T11:00:02+0900] [SCAN ] [zip         ] C:\Windows\System32\notepad.exe -> infected.zip:C/Windows/System32/notepad.exe
 [2026-03-23T11:00:02+0900] [SCAN ] [-           ] Complete — matched: 1  archive: scan_out\infected.zip
 ```
+
+### Run Record
+
+`collection.log` starts with the conditions of the run (`[INFO ] [run         ]` lines), so that a collection can be explained from its log alone:
+
+| Item | Content |
+| ---- | ------- |
+| `Run started` | Start time with time zone |
+| `Tool` / `Build commit` / `Build target` | Version, short hash of the source commit and target of this `washi.exe`. `-dirty` after the hash means the tracked files had uncommitted changes when it was built; `unknown` means it was built without git or outside a checkout |
+| `Host` / `OS` / `Administrator` | `COMPUTERNAME`, Windows version and build, whether washi ran elevated |
+| `Mode` / `Categories` / `Options` / `Output` | `collect` or `scan`, the `--category` selection, the main options and the output directory |
+| `Config file` | Path and SHA-256 of the `config.yaml` that was used, or `none` |
+| `Artifact definitions` | Number of definitions selected |
+
+The last line is `Run finished` with the end time and the elapsed time. A log without it belongs to a run that was interrupted. With `--zip`, a `Collection finished (ZIP follows)` line is written before the ZIP is made: the log copy inside the ZIP ends there. `scan` writes the same record without the collection-only items. The command line is not copied as it is; only the items above are recorded.
 
 ### Network Paths
 
@@ -529,6 +561,10 @@ tools\
 ```
 
 > If `tools\winpmem*.exe` is not found, a warning is logged and artifact collection proceeds without memory acquisition.
+
+washi then computes the SHA-256 of `memory.dmp` and records it in `collection.log` as an `[OK   ]` line. The file is read once more for this, in fixed-size blocks, so it takes extra time for a large dump but memory use does not grow with its size. The hash is recorded before artifact collection and before `--zip`, so the log copy inside the ZIP contains it as well. The dump is not counted in the `Complete — OK: ...` line.
+
+Use `--no-mem-hash` to skip the hash. `collection.log` always says why there is no hash: skipped by `--no-mem-hash`, no `winpmem*.exe`, no `memory.dmp` written, or a read error. None of these stops the collection. If winpmem ends with an error code but leaves a `memory.dmp`, its hash is recorded in a `[WARN ]` line saying that the dump may be incomplete.
 
 ---
 

@@ -803,6 +803,7 @@ impl RunCtx<'_> {
         Report {
             tool: "washi-upload".into(),
             tool_version: env!("CARGO_PKG_VERSION").into(),
+            build_commit: env!("WASHI_BUILD_COMMIT").into(),
             started: self.started.clone(),
             finished: Times::now(),
             host: report::hostname(),

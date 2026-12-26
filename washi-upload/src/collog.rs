@@ -237,6 +237,24 @@ mod tests {
         }
     }
 
+    /// `washi --mem` logs the hash of memory.dmp as an `[OK]` line, which makes
+    /// it a reference like any collected file.
+    #[test]
+    fn memory_dump_ok_line_is_a_reference() {
+        let l = format!(
+            r"[2026-03-21T10:30:04+0900] [OK   ] [winpmem_x64 ] physical memory -> E:\washi\{FOLDER}\memory.dmp (5000 bytes, SHA256: {H})"
+        );
+        let p = parse_log(&l, r"F:\HOSTNAME_ALL_20261203103000", FOLDER);
+        let e = lookup(&p, "memory.dmp").unwrap();
+        assert_eq!((e.bytes, e.sha256.as_str()), (5000, H));
+
+        // A dump winpmem did not finish is only a warning, not a reference.
+        let l = format!(
+            "[2026-03-21T10:30:04+0900] [WARN ] [-           ] memory.dmp may be incomplete: winpmem_x64 ended with exit code 1 (5000 bytes, SHA256: {H})"
+        );
+        assert!(parse_ok_line(&l).is_none());
+    }
+
     #[test]
     fn malformed_ok_lines_are_ignored() {
         let bad_hash = "[t] [OK   ] [NTFS        ] C:\\a -> E:\\o\\a (1 bytes, SHA256: xyz)";
