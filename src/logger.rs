@@ -9,6 +9,7 @@
 //! [2026-03-21T10:30:03+09:00] [WARN ] [-           ] path resolution failed for 'X': ...
 //! [2026-03-21T10:30:04+09:00] [SKIP ] [network     ] \\server\share\x — unverified: network path (UNC), not opened (source: X)
 //! [2026-03-21T10:30:05+09:00] [SKIP ] [link        ] C:\Windows\System32\Tasks\x — unverified: symbolic link or reparse point, not followed (source: X)
+//! [2026-03-21T10:30:06+09:00] [FAIL ] [zip         ] E:\out\HOST.zip — ZIP is incomplete: 1 file(s) failed, 0 not attempted
 //! ```
 
 use anyhow::{Context, Result};
@@ -203,6 +204,19 @@ impl AuditLogger {
             "zip",
             path.display(),
             entry,
+        );
+        self.write_line(&line);
+    }
+
+    /// Log a file that could not be stored in a ZIP, or a ZIP that is
+    /// incomplete.
+    pub fn log_zip_fail(&mut self, path: &Path, reason: &str) {
+        let line = format!(
+            "{} [FAIL ] [{:<12}] {} — {}",
+            timestamp(),
+            "zip",
+            path.display(),
+            reason,
         );
         self.write_line(&line);
     }

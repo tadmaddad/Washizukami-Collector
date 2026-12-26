@@ -1,3 +1,4 @@
+mod archive;
 mod collector;
 mod config;
 mod exttools;
@@ -20,7 +21,6 @@ use config::CollectionFilter;
 use netpath::BlockedPath;
 use ntfs_reader::NtfsReader;
 use std::collections::{BTreeSet, HashSet};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 // ── CLI definition ────────────────────────────────────────────────────────────
@@ -116,6 +116,27 @@ struct NtfsDriveDiscovery {
     skipped: Vec<char>,
     /// Drive letters mapped to a network location: never accessed.
     network: Vec<char>,
+    /// NTFS drives left out because the output directory is on them.
+    excluded: Vec<char>,
+}
+
+impl NtfsDriveDiscovery {
+    /// Why `%AllNtfsDrives%` has no drive to collect: none was detected, or
+    /// every detected one was excluded as the output volume.
+    fn no_drives_message(&self) -> String {
+        if self.excluded.is_empty() {
+            return format!("no NTFS drives detected for {ALL_NTFS_DRIVES_TOKEN}");
+        }
+        let list = self
+            .excluded
+            .iter()
+            .map(|d| format!("{d}:"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "no NTFS drives left for {ALL_NTFS_DRIVES_TOKEN}: every detected NTFS drive was excluded as the output volume ({list})"
+        )
+    }
 }
 
 // ── Entry point ───────────────────────────────────────────────────────────────
@@ -311,6 +332,7 @@ fn run(no_args: bool) -> Result<()> {
                 cli.allow_same_volume_output,
             );
             discovery.ntfs = kept;
+            discovery.excluded = excluded.clone();
             excluded
         }
         None => Vec::new(),
@@ -430,14 +452,14 @@ fn run(no_args: bool) -> Result<()> {
         let target_paths =
             expand_target_paths(&def.target_path, cli.volume, drive_discovery.as_ref());
         if target_paths.is_empty() {
+            let reason = drive_discovery
+                .as_ref()
+                .map(NtfsDriveDiscovery::no_drives_message)
+                .unwrap_or_else(|| "no NTFS drives available for %AllNtfsDrives%".to_owned());
             if cli.verbose {
-                ui::print_skip(
-                    &def.category,
-                    &def.name,
-                    "no NTFS drives available for %AllNtfsDrives%",
-                );
+                ui::print_skip(&def.category, &def.name, &reason);
             }
-            audit.log_warn("no NTFS drives available for %AllNtfsDrives%");
+            audit.log_warn(&reason);
             n_skip += 1;
             cat_skip += 1;
             continue;
@@ -607,7 +629,10 @@ fn run(no_args: bool) -> Result<()> {
 
     // ── ZIP archive ──────────────────────────────────────────────────────────
     if cli.zip {
-        let zip_path = create_zip(&output_base).context("failed to create ZIP archive")?;
+        // Everything collected is already on disk and logged; a ZIP failure is
+        // logged by zip_directory and only turns the exit code into an error.
+        let zip_path = archive::zip_directory(&output_base, &mut audit)
+            .context("failed to create ZIP archive")?;
         ui::print_info(&format!("Archive: {}", zip_path.display()));
     }
 
@@ -904,7 +929,7 @@ fn report_drive_discovery(
 
     if with_ui {
         if discovery.ntfs.is_empty() {
-            ui::print_warn("no NTFS drives detected for %AllNtfsDrives%");
+            ui::print_warn(&discovery.no_drives_message());
         } else {
             let list = discovery
                 .ntfs
@@ -937,7 +962,7 @@ fn report_drive_discovery(
             );
         }
         if discovery.ntfs.is_empty() {
-            logger.log_warn("no NTFS drives detected for %AllNtfsDrives%");
+            logger.log_warn(&discovery.no_drives_message());
         } else {
             let list = discovery
                 .ntfs
@@ -962,65 +987,41 @@ fn report_drive_discovery(
     }
 }
 
-// ── ZIP archive ───────────────────────────────────────────────────────────────
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// Compress the entire `output_base` directory into `<output_base>.zip`,
-/// placed in the same parent directory.
-///
-/// Returns the path of the created ZIP file.
-fn create_zip(output_base: &Path) -> Result<PathBuf> {
-    let zip_path = output_base.with_extension("zip");
-    let zip_file = std::fs::File::create(&zip_path)
-        .with_context(|| format!("cannot create '{}'", zip_path.display()))?;
+    #[test]
+    fn no_drives_message_tells_undetected_from_excluded() {
+        let none = NtfsDriveDiscovery::default();
+        assert_eq!(
+            none.no_drives_message(),
+            "no NTFS drives detected for %AllNtfsDrives%"
+        );
 
-    let mut zip = zip::ZipWriter::new(zip_file);
-    let options = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated);
-
-    // Walk every file under output_base and add it with a path relative to
-    // output_base's *parent* so the archive contains e.g. HOSTNAME/Registry/...
-    let base_parent = output_base.parent().unwrap_or(output_base);
-
-    for entry in walkdir(output_base)? {
-        let rel = entry
-            .strip_prefix(base_parent)
-            .context("failed to compute relative path for ZIP entry")?;
-
-        // Use forward slashes inside the archive (ZIP spec).
-        let zip_name = rel.to_string_lossy().replace('\\', "/");
-
-        zip.start_file(&zip_name, options)
-            .with_context(|| format!("failed to add '{zip_name}' to archive"))?;
-
-        let data = std::fs::read(&entry)
-            .with_context(|| format!("failed to read '{}' for archiving", entry.display()))?;
-        zip.write_all(&data)
-            .with_context(|| format!("failed to write '{zip_name}' to archive"))?;
+        let all_excluded = NtfsDriveDiscovery {
+            excluded: vec!['E'],
+            ..Default::default()
+        };
+        assert_eq!(
+            all_excluded.no_drives_message(),
+            "no NTFS drives left for %AllNtfsDrives%: every detected NTFS drive was excluded as the output volume (E:)"
+        );
     }
 
-    zip.finish().context("failed to finalise ZIP archive")?;
-    Ok(zip_path)
-}
-
-/// Recursively collect all *file* paths under `dir`, sorted for determinism.
-fn walkdir(dir: &Path) -> Result<Vec<PathBuf>> {
-    let mut files = Vec::new();
-    collect_files(dir, &mut files)?;
-    files.sort();
-    Ok(files)
-}
-
-fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
-    for entry in std::fs::read_dir(dir)
-        .with_context(|| format!("cannot read directory '{}'", dir.display()))?
-    {
-        let entry = entry.with_context(|| format!("error reading entry in '{}'", dir.display()))?;
-        let path = entry.path();
-        if path.is_dir() {
-            collect_files(&path, out)?;
-        } else {
-            out.push(path);
-        }
+    #[test]
+    fn excluded_drive_is_written_to_the_log_as_the_reason() {
+        let dir = std::env::temp_dir().join(format!("washi_main_excluded_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut audit = logger::AuditLogger::new(&dir).unwrap();
+        let discovery = NtfsDriveDiscovery {
+            excluded: vec!['E'],
+            ..Default::default()
+        };
+        report_drive_discovery(Some(&discovery), false, Some(&mut audit));
+        let log = std::fs::read_to_string(dir.join("collection.log")).unwrap();
+        assert!(log.contains("excluded as the output volume (E:)"), "{log}");
+        assert!(!log.contains("no NTFS drives detected"), "{log}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
-    Ok(())
 }

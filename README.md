@@ -349,6 +349,12 @@ The output directory (`-o` / `scan --output`) may be a network share: it is allo
 
 Entry names in `infected.zip` are built from each file's path without `.` / `..`, root or drive colon (`C:\Windows\x.exe` → `C/Windows/x.exe`); a duplicate name gets a `~2` suffix. Every file → entry mapping is recorded in `collection.log`.
 
+### ZIP Output
+
+`--zip` and `infected.zip` are written as a stream, so memory use does not grow with the file size, and files larger than 4 GiB are supported, including `memory.dmp` from `--mem`.
+
+If a file cannot be read, it is left out of the ZIP and the remaining files are still added. If the ZIP itself cannot be written (for example, the disk is full), nothing more is added. In both cases the ZIP is kept, and `collection.log` records the file and the reason as `[FAIL ] [zip         ]`, followed by a line saying `ZIP is incomplete`. With `--zip`, washi then ends with exit code 1; the collected files in the output folder are not affected. Check the `collection.log` in the output folder, not the copy inside the ZIP: that copy is made before the ZIP is finished.
+
 ### Output Folder Safety
 
 Output folder, category and file names that contain characters Windows does not allow in a name (such as `\ / : * ? " < > |`), reserved device names (`CON`, `NUL`, `COM1`, ...) or trailing dots and spaces are converted (for example `:` → `_`, `CON` → `_CON`) and collection continues. Ordinary names are not changed. The conversion is recorded in `collection.log`: a `[WARN ]` line for a converted `COMPUTERNAME` or category name, and the usual `[OK   ]` line (`source -> destination`) for each file.
