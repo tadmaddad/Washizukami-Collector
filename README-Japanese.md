@@ -106,6 +106,7 @@ Options:
       --dry-run                    パス解決結果のみ表示（ファイルは収集しない）
       --zip                        収集完了後に ZIP アーカイブを生成
       --mem                        tools\winpmem*.exe でメモリダンプを取得（収集前に実行）
+      --no-mem-hash                memory.dmp の SHA-256 計算を省略（--mem と併用。省略した旨をログに記録）
       --vss                        取得可能なすべての Volume Shadow Copy から収集しつつ、
                                    ライブボリュームも常に同時収集
       --volume <LETTER>            収集対象のドライブレターを上書き。
@@ -325,12 +326,28 @@ washi.exe --category Paging
 ### 監査ログ形式
 
 ```
+[2026-03-21T10:29:58+0900] [INFO ] [run         ] Run started: 2026-03-21T10:29:58+09:00
+[2026-03-21T10:29:58+0900] [INFO ] [run         ] Tool: washi 0.9.0
+[2026-03-21T10:29:58+0900] [INFO ] [run         ] Build commit: 0123456789ab
+[2026-03-21T10:29:58+0900] [INFO ] [run         ] Build target: x86_64-pc-windows-gnu
+[2026-03-21T10:29:58+0900] [INFO ] [run         ] Host: HOSTNAME
+[2026-03-21T10:29:58+0900] [INFO ] [run         ] OS: Windows 11 Pro 24H2 (build 26100.2314)
+[2026-03-21T10:29:58+0900] [INFO ] [run         ] Administrator: yes
+[2026-03-21T10:29:58+0900] [INFO ] [run         ] Mode: collect
+[2026-03-21T10:29:58+0900] [INFO ] [run         ] Categories: all (no --category)
+[2026-03-21T10:29:58+0900] [INFO ] [run         ] Options: zip=no mem=yes no-mem-hash=no vss=no volume=(not set) verbose=no allow-same-volume-output=no
+[2026-03-21T10:29:58+0900] [INFO ] [run         ] Output: E:\washi\HOSTNAME_ALL_20260321102958 (default)
+[2026-03-21T10:29:58+0900] [INFO ] [run         ] Config file: E:\washi\config.yaml (SHA256: abcd1234...)
+[2026-03-21T10:29:58+0900] [INFO ] [run         ] Artifact definitions: 45
+[2026-03-21T10:29:58+0900] [TOOL ] [winpmem_x64 ] Starting: tools\winpmem_x64.exe -> HOSTNAME_ALL_20260321102958\memory.dmp
+[2026-03-21T10:29:59+0900] [TOOL ] [winpmem_x64 ] Success (exit 0): tools\winpmem_x64.exe
+[2026-03-21T10:29:59+0900] [OK   ] [winpmem_x64 ] physical memory -> HOSTNAME_ALL_20260321102958\memory.dmp (17179869184 bytes, SHA256: abcd1234...)
 [2026-03-21T10:30:00+0900] [OK   ] [NTFS        ] C:\Windows\System32\config\SAM -> HOSTNAME_ALL_20260418120000\Registry\C\Windows\System32\config\SAM (262144 bytes, SHA256: abcd1234...)
 [2026-03-21T10:30:01+0900] [SKIP ] [-           ] C:\path\missing — file not found
 [2026-03-21T10:30:01+0900] [SKIP ] [network     ] \\fileserver\share\app.log — unverified: network path (UNC), not opened (source: artifact 'App Log' [Custom])
 [2026-03-21T10:30:02+0900] [FAIL ] [-           ] C:\path\locked — <error>
-[2026-03-21T10:30:03+0900] [TOOL ] [winpmem_x64 ] Starting: tools\winpmem_x64.exe -> HOSTNAME_ALL_20260418120000\memory.dmp
 [2026-03-21T10:30:10+0900] [INFO ] [-           ] Complete — OK: 141  Skipped: 1  Failed: 0
+[2026-03-21T10:30:10+0900] [INFO ] [run         ] Run finished: 2026-03-21T10:30:10+09:00 (elapsed 12.0 s)
 
 # washi.exe scan 実行時
 [2026-03-23T11:00:00+0900] [SCAN ] [yr          ] Starting scan — engine: ./tools/yr.exe  rules: malware.yar  targets: 59  network paths not opened: 0
@@ -338,6 +355,21 @@ washi.exe --category Paging
 [2026-03-23T11:00:02+0900] [SCAN ] [zip         ] C:\Windows\System32\notepad.exe -> infected.zip:C/Windows/System32/notepad.exe
 [2026-03-23T11:00:02+0900] [SCAN ] [-           ] Complete — matched: 1  archive: scan_out\infected.zip
 ```
+
+### 実行記録
+
+`collection.log` の冒頭には、実行時の条件を `[INFO ] [run         ]` 行で記録します。ログだけで、どの版をどの条件で実行したかを確認できます。
+
+| 項目 | 内容 |
+| ---- | ---- |
+| `Run started` | 開始時刻（タイムゾーン付き） |
+| `Tool` / `Build commit` / `Build target` | `washi.exe` のバージョン、ビルド元コミットの短縮ハッシュ、ビルドターゲット。ハッシュ末尾の `-dirty` は、git 管理下のファイルに未コミットの変更がある状態でビルドしたことを示す。git のない環境やリポジトリ外でビルドした場合は `unknown` |
+| `Host` / `OS` / `Administrator` | `COMPUTERNAME`、Windows のバージョンとビルド番号、管理者権限の有無 |
+| `Mode` / `Categories` / `Options` / `Output` | `collect` または `scan`、`--category` の指定、主要オプション、出力先 |
+| `Config file` | 使用した `config.yaml` のパスと SHA-256。使用しない場合は `none` |
+| `Artifact definitions` | 選択された定義の数 |
+
+最終行は `Run finished` で、終了時刻と所要時間を記録します。この行がないログは、途中で中断された実行のものです。`--zip` 指定時は、ZIP 作成の前に `Collection finished (ZIP follows)` 行も記録します。ZIP 内のログはこの行で終わります。`scan` でも、収集専用の項目を除いて同じ記録を残します。コマンドラインはそのまま記録せず、上記の項目だけを記録します。
 
 ### ネットワークパス
 
@@ -527,6 +559,10 @@ tools\
 ```
 
 > `tools\winpmem*.exe` が見つからない場合は警告をログに記録し、アーティファクト収集のみ続行します。
+
+取得後、`memory.dmp` の SHA-256 を計算し、`collection.log` に `[OK   ]` 行として記録します。このためにファイルをもう一度読むので、大きなダンプでは時間がかかりますが、固定サイズのブロックで読むため、メモリ使用量はファイルサイズに比例しません。ハッシュはアーティファクト収集と `--zip` より前に記録するため、ZIP 内のログにも含まれます。`Complete — OK: ...` の件数にはダンプを含みません。
+
+`--no-mem-hash` を指定すると、ハッシュ計算を省略します。ハッシュがない場合は、その理由（`--no-mem-hash` による省略、`winpmem*.exe` がない、`memory.dmp` が作成されていない、読み取りエラー）を `collection.log` に必ず記録します。いずれの場合も収集は続行します。winpmem がエラーコードで終了しても `memory.dmp` が残っていれば、不完全な可能性があることを示す `[WARN ]` 行にハッシュを記録します。
 
 ---
 
