@@ -25,7 +25,7 @@
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 // ── Embedded YAML sources (Core Set) ──────────────────────────────────────────
 //
@@ -234,6 +234,14 @@ impl CollectionFilter {
     }
 }
 
+/// The `config.yaml` a run used, for `collection.log`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigFile {
+    pub path: PathBuf,
+    /// Lowercase hex SHA-256 of the bytes that were parsed.
+    pub sha256: String,
+}
+
 // ── Public API ────────────────────────────────────────────────────────────────
 
 /// Load the filtered artifact list ready for collection.
@@ -244,16 +252,17 @@ impl CollectionFilter {
 /// 3. Merge custom artifact definitions from `config.yaml` into the embedded
 ///    set (custom entries with the same `name` override the embedded one).
 /// 4. Merge filters: `config.yaml` filter < `cli_filter` (CLI wins).
-/// 5. Return only artifacts that pass the combined filter.
+/// 5. Return only artifacts that pass the combined filter, and which
+///    `config.yaml` was used, if any.
 pub fn load_artifacts(
     exe_dir: &Path,
     cli_filter: Option<&CollectionFilter>,
-) -> Result<Vec<ArtifactDefinition>> {
+) -> Result<(Vec<ArtifactDefinition>, Option<ConfigFile>)> {
     let mut defs = load_embedded()?;
 
-    let (file_filter, custom_defs) = match load_external_config(exe_dir)? {
-        Some(ext) => ext.into_filter(),
-        None => (CollectionFilter::default(), vec![]),
+    let ((file_filter, custom_defs), config_file) = match load_external_config(exe_dir)? {
+        Some((ext, file)) => (ext.into_filter(), Some(file)),
+        None => ((CollectionFilter::default(), vec![]), None),
     };
 
     // Merge custom definitions: override by name, then append new ones.
@@ -275,11 +284,12 @@ pub fn load_artifacts(
 
     ensure_known_categories(&defs, &effective)?;
 
-    Ok(if effective.is_empty() {
+    let selected = if effective.is_empty() {
         defs
     } else {
         apply_filter(defs, &effective)
-    })
+    };
+    Ok((selected, config_file))
 }
 
 /// Apply a `CollectionFilter` to a list of definitions and return the survivors.
@@ -350,7 +360,7 @@ fn load_embedded() -> Result<Vec<ArtifactDefinition>> {
 
 /// Read `<exe_dir>/config.yaml` and parse it as an [`ExternalConfig`].
 /// Returns `None` if the file does not exist (not an error).
-fn load_external_config(exe_dir: &Path) -> Result<Option<ExternalConfig>> {
+fn load_external_config(exe_dir: &Path) -> Result<Option<(ExternalConfig, ConfigFile)>> {
     let path = exe_dir.join("config.yaml");
     if !path.exists() {
         return Ok(None);
@@ -362,7 +372,9 @@ fn load_external_config(exe_dir: &Path) -> Result<Option<ExternalConfig>> {
     let config: ExternalConfig = serde_yaml::from_str(&contents)
         .with_context(|| format!("failed to parse '{}' as ExternalConfig", path.display()))?;
 
-    Ok(Some(config))
+    // Hash what was parsed, not a second read of the file.
+    let (_, sha256) = crate::collector::hash_reader(&mut contents.as_bytes())?;
+    Ok(Some((config, ConfigFile { path, sha256 })))
 }
 
 fn ensure_known_categories(defs: &[ArtifactDefinition], filter: &CollectionFilter) -> Result<()> {
@@ -625,7 +637,7 @@ mod tests {
         let tmp = std::env::temp_dir().join("rust_cdir_config_test_nofile");
         std::fs::create_dir_all(&tmp).unwrap();
         // No config.yaml in tmp
-        let defs = load_artifacts(&tmp, None).unwrap();
+        let (defs, _) = load_artifacts(&tmp, None).unwrap();
         assert_eq!(defs.len(), load_embedded().unwrap().len());
         std::fs::remove_dir_all(&tmp).unwrap();
     }
@@ -638,7 +650,7 @@ mod tests {
         let yaml = "disabled_categories:\n  - EventLogs\n";
         std::fs::write(tmp.join("config.yaml"), yaml).unwrap();
 
-        let defs = load_artifacts(&tmp, None).unwrap();
+        let (defs, _) = load_artifacts(&tmp, None).unwrap();
         assert!(defs.iter().all(|d| d.category != "EventLogs"));
 
         std::fs::remove_dir_all(&tmp).unwrap();
@@ -652,7 +664,7 @@ mod tests {
         let yaml = "enabled_artifacts:\n  - SAM Registry Hive\n";
         std::fs::write(tmp.join("config.yaml"), yaml).unwrap();
 
-        let defs = load_artifacts(&tmp, None).unwrap();
+        let (defs, _) = load_artifacts(&tmp, None).unwrap();
         assert_eq!(defs.len(), 1);
         assert_eq!(defs[0].name, "SAM Registry Hive");
 
@@ -673,7 +685,7 @@ mod tests {
             enabled_artifacts: vec!["SAM Registry Hive".to_owned()],
             ..Default::default()
         };
-        let defs = load_artifacts(&tmp, Some(&cli)).unwrap();
+        let (defs, _) = load_artifacts(&tmp, Some(&cli)).unwrap();
         assert_eq!(defs.len(), 1);
         assert_eq!(defs[0].name, "SAM Registry Hive");
 
@@ -697,7 +709,7 @@ artifacts:
         std::fs::write(tmp.join("config.yaml"), yaml).unwrap();
 
         let embedded_count = load_embedded().unwrap().len();
-        let defs = load_artifacts(&tmp, None).unwrap();
+        let (defs, _) = load_artifacts(&tmp, None).unwrap();
         assert_eq!(defs.len(), embedded_count + 1);
         assert!(defs.iter().any(|d| d.name == "My Custom Log"));
 
@@ -720,7 +732,7 @@ artifacts:
         std::fs::write(tmp.join("config.yaml"), yaml).unwrap();
 
         let embedded_count = load_embedded().unwrap().len();
-        let defs = load_artifacts(&tmp, None).unwrap();
+        let (defs, _) = load_artifacts(&tmp, None).unwrap();
         // Total count stays the same — override, not addition
         assert_eq!(defs.len(), embedded_count);
         let sam = defs.iter().find(|d| d.name == "SAM Registry Hive").unwrap();
@@ -744,7 +756,7 @@ artifacts:
         std::fs::write(tmp.join("config.yaml"), yaml).unwrap();
 
         let embedded_count = load_embedded().unwrap().len();
-        let defs = load_artifacts(&tmp, None).unwrap();
+        let (defs, _) = load_artifacts(&tmp, None).unwrap();
         assert_eq!(defs.len(), embedded_count);
 
         std::fs::remove_dir_all(&tmp).unwrap();
@@ -767,7 +779,7 @@ artifacts:
 "#;
         std::fs::write(tmp.join("config.yaml"), yaml).unwrap();
 
-        let defs = load_artifacts(&tmp, None).unwrap();
+        let (defs, _) = load_artifacts(&tmp, None).unwrap();
         assert_eq!(defs.len(), 1);
         assert_eq!(defs[0].name, "My App Log");
 
@@ -808,7 +820,7 @@ artifacts:
             enabled_categories: vec!["Custom".to_owned()],
             ..Default::default()
         };
-        let defs = load_artifacts(&tmp, Some(&cli)).unwrap();
+        let (defs, _) = load_artifacts(&tmp, Some(&cli)).unwrap();
         assert_eq!(defs.len(), 1);
         assert_eq!(defs[0].name, "My Custom Log");
 

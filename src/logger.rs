@@ -3,6 +3,8 @@
 //! Writes one line per event to `<output_base>/collection.log` in the format:
 //!
 //! ```text
+//! [2026-03-21T10:30:00+09:00] [INFO ] [run         ] Tool: washi 0.9.0
+//! [2026-03-21T10:30:00+09:00] [OK   ] [winpmem_x64 ] physical memory -> output\...\memory.dmp (17179869184 bytes, SHA256: abcd1234...)
 //! [2026-03-21T10:30:00+09:00] [OK   ] [NTFS        ] C:\Windows\...\SAM -> output\...\SAM (262144 bytes, SHA256: abcd1234...)
 //! [2026-03-21T10:30:01+09:00] [SKIP ] [-           ] C:\path\missing — file not found
 //! [2026-03-21T10:30:02+09:00] [FAIL ] [File        ] C:\path\locked — <error>
@@ -137,6 +139,28 @@ impl AuditLogger {
     /// Log an informational message not tied to a specific CollectionResult.
     pub fn log_info(&mut self, msg: &str) {
         let line = format!("{} [INFO ] [{:<12}] {}", timestamp(), "-", msg);
+        self.write_line(&line);
+    }
+
+    /// Log one item of the run record (see [`crate::runrecord`]).
+    pub fn log_run(&mut self, key: &str, value: &str) {
+        // Keep every item on one line.
+        let value = value.replace(char::is_control, "?");
+        let line = format!("{} [INFO ] [{:<12}] {key}: {value}", timestamp(), "run");
+        self.write_line(&line);
+    }
+
+    /// Log a completed memory dump with its SHA-256, in the format of a
+    /// collected file.
+    pub fn log_memory_ok(&mut self, tool: &Path, dump: &Path, bytes: u64, sha256: &str) {
+        let line = format!(
+            "{} [OK   ] [{:<12}] physical memory -> {} ({} bytes, SHA256: {})",
+            timestamp(),
+            tool_name(tool),
+            dump.display(),
+            bytes,
+            sha256,
+        );
         self.write_line(&line);
     }
 
@@ -288,6 +312,6 @@ fn timestamp() -> String {
     Local::now().format("[%Y-%m-%dT%H:%M:%S%z]").to_string()
 }
 
-fn tool_name(tool: &Path) -> &str {
+pub fn tool_name(tool: &Path) -> &str {
     tool.file_stem().and_then(OsStr::to_str).unwrap_or("tool")
 }

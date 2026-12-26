@@ -5,6 +5,7 @@ use anyhow::Result;
 
 use crate::archive::EvidenceZip;
 use crate::netpath;
+use crate::runrecord::{self, RunRecord, yes_no};
 use crate::volume;
 
 /// Task Scheduler's task folder (read by `scan`).
@@ -121,6 +122,23 @@ pub fn run_scan(args: ScanArgs) -> Result<()> {
             return Ok(());
         }
     };
+    let run_record = RunRecord::start(
+        &mut audit,
+        &runrecord::BUILD,
+        &[
+            ("Mode", "scan".to_owned()),
+            (
+                "Options",
+                format!(
+                    "yara-path={} rules={} allow-same-volume-output={}",
+                    args.yara_path.display(),
+                    args.rules.display(),
+                    yes_no(args.allow_same_volume_output),
+                ),
+            ),
+            ("Output", args.output.display().to_string()),
+        ],
+    );
     if let Some(msg) = &same_volume_warning {
         audit.log_warn(msg);
     }
@@ -159,6 +177,7 @@ pub fn run_scan(args: ScanArgs) -> Result<()> {
 
     if scannable.is_empty() {
         crate::ui::print_info("No scannable targets after filtering.");
+        run_record.finish(&mut audit);
         return Ok(());
     }
     crate::ui::print_info(&format!("{} target(s) to scan", scannable.len()));
@@ -193,6 +212,7 @@ pub fn run_scan(args: ScanArgs) -> Result<()> {
 
     crate::ui::print_scan_summary(scannable.len(), matches.len(), network.len(), zip_result);
     audit.log_scan_summary(matches.len(), zip_result);
+    run_record.finish(&mut audit);
     Ok(())
 }
 

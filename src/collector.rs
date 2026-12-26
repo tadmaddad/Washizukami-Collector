@@ -566,6 +566,12 @@ fn hash_and_copy<R: Read, W: Write>(reader: &mut R, writer: &mut W) -> Result<(u
     Ok((total, hex))
 }
 
+/// SHA-256 of everything `reader` yields, read in fixed-size blocks (memory
+/// use does not depend on the size). Returns `(bytes_read, lowercase_hex)`.
+pub fn hash_reader<R: Read>(reader: &mut R) -> Result<(u64, String)> {
+    hash_and_copy(reader, &mut std::io::sink())
+}
+
 /// Format a byte slice as a lowercase hexadecimal string.
 fn hex_string(bytes: &[u8]) -> String {
     bytes
