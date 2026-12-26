@@ -170,6 +170,9 @@ pub struct Totals {
 pub struct Report {
     pub tool: String,
     pub tool_version: String,
+    /// Source commit of this build (`-dirty` if the tree had changes), or
+    /// `unknown`.
+    pub build_commit: String,
     pub started: Times,
     pub finished: Times,
     pub host: String,
